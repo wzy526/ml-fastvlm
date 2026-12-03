@@ -330,6 +330,22 @@ def centernet_targets(boxes, H, W, kappa, sigma_min):
     return heat, cells, torch.tensor(size), torch.tensor(off)
 
 
+def gauss_target(boxes, H, W, kappa, sigma_min):
+    """Soft-CE target (H, W), sums to 1. Each box gets equal mass on a Gaussian at its centre,
+    sigma = kappa x its side in cells (>= sigma_min), the same width as the CenterNet heatmap;
+    no spike forced onto the centre cell. One box is that Gaussian normalised."""
+    ys = torch.arange(H, dtype=torch.float32)[:, None] + 0.5
+    xs = torch.arange(W, dtype=torch.float32)[None, :] + 0.5
+    tgt = torch.zeros(H, W)
+    for x0, y0, x1, y1 in boxes:
+        mx, my = (x0 + x1) / 2 * W, (y0 + y1) / 2 * H
+        bw, bh = max((x1 - x0) * W, 1e-2), max((y1 - y0) * H, 1e-2)
+        sx, sy = max(kappa * bw, sigma_min), max(kappa * bh, sigma_min)
+        g = torch.exp(-(xs - mx) ** 2 / (2 * sx * sx) - (ys - my) ** 2 / (2 * sy * sy))
+        tgt = tgt + g / g.sum().clamp(min=1e-12)
+    return tgt / len(boxes)
+
+
 def centernet_loss(out, boxes, kappa, sigma_min, size_w, off_w):
     """out (H, W, 5): heatmap logit, log w, log h, offset x, offset y (cells).
     -> (total, heat, size, off). heat: CenterNet's penalty-reduced focal (alpha 2, beta 4) on the
@@ -763,11 +779,12 @@ def main():
                          "track the GT-box density instead of being set by the focal term")
     ap.add_argument("--focal_w", type=float, default=0.5,
                     help="weight of the focal BCE (x100 inside head_loss); 0 = soft CE only")
-    ap.add_argument("--loss", choices=["ce_focal", "centernet"], default="ce_focal",
-                    help="ce_focal: softmax CE (+ focal BCE, --ce_weight / --focal_w), one output per cell. "
-                         "centernet: 5 outputs per cell (heatmap, log w, log h, offset x, y); penalty-reduced "
-                         "focal on a size-adaptive Gaussian heatmap + --size_w x L1(log size) + --off_w x "
-                         "L1(offset) at the box centre cells (--head xattn)")
+    ap.add_argument("--loss", choices=["ce_focal", "gauss", "centernet"], default="ce_focal",
+                    help="ce_focal: softmax CE (+ focal BCE, --ce_weight / --focal_w) on the GT-box cells, "
+                         "one output per cell. gauss: softmax CE on a size-adaptive Gaussian at each box "
+                         "centre (--kappa, --sigma_min), one output per cell. centernet: 5 outputs per cell "
+                         "(heatmap, log w, log h, offset x, y); penalty-reduced focal on that Gaussian + "
+                         "--size_w x L1(log size) + --off_w x L1(offset) at the box centre cells (--head xattn)")
     ap.add_argument("--kappa", type=float, default=1 / 6, help="centernet: Gaussian sigma = kappa x box side")
     ap.add_argument("--sigma_min", type=float, default=0.5, help="centernet: sigma floor, cells")
     ap.add_argument("--size_w", type=float, default=0.1)
@@ -907,6 +924,12 @@ def main():
             if mask.sum() == 0:
                 skipped += 1
                 loss = out.sum() * 0.0                         # keep DDP's collective in step
+            elif args.loss == "gauss":
+                t = gauss_target(r["boxes"], *logits.shape, args.kappa, args.sigma_min)
+                loss = head_loss(logits, mask, focal_w=0.0, ce_weight=1.0,
+                                 target=t.to(logits.device)) / args.accum
+                run_mass += softmax_mass(logits, mask)
+                run_n += 1
             elif args.loss == "centernet":
                 loss, *parts = centernet_loss(out, r["boxes"], args.kappa, args.sigma_min,
                                               args.size_w, args.off_w)
@@ -949,7 +972,8 @@ def main():
                         head_type=args.head, d=args.d, layers=args.xlayers, heads=args.xheads,
                         lr_tok=args.lr_tok, loss=args.loss,
                         n_out=5 if args.loss == "centernet" else 1,
-                        **(dict(kappa=args.kappa, sigma_min=args.sigma_min) if args.loss == "centernet" else {})))
+                        **(dict(kappa=args.kappa, sigma_min=args.sigma_min)
+                           if args.loss in ("centernet", "gauss") else {})))
             barrier()
 
 
