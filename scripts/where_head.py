@@ -489,6 +489,8 @@ def main():
     ap.add_argument("--ce_weight", type=float, default=1.0,
                     help="weight of the softmax CE. 1 = original loss; 20 makes the softmax "
                          "track the GT-box density instead of being set by the focal term")
+    ap.add_argument("--focal_w", type=float, default=0.5,
+                    help="weight of the focal BCE (x100 inside head_loss); 0 = soft CE only")
     ap.add_argument("--txt_layer", type=int, default=15)
     ap.add_argument("--hd_cap", type=int, default=5017600)
     ap.add_argument("--attn", default="sdpa")
@@ -620,7 +622,8 @@ def main():
                 skipped += 1
                 loss = logits.sum() * 0.0                      # keep DDP's collective in step
             else:
-                loss = head_loss(logits, mask, ce_weight=args.ce_weight, target=tgt) / args.accum
+                loss = head_loss(logits, mask, focal_w=args.focal_w, ce_weight=args.ce_weight,
+                                 target=tgt) / args.accum
                 run_mass += softmax_mass(logits, mask)
                 run_n += 1
             loss.backward()
