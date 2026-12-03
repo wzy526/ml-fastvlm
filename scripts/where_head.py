@@ -366,6 +366,23 @@ def centernet_loss(out, boxes, kappa, sigma_min, size_w, off_w):
     return heat + size_w * size + off_w * off, heat, size, off
 
 
+def sm_centernet_loss(out, boxes, kappa, sigma_min, size_w, off_w):
+    """Softmax CenterNet. out (H, W, 5): heatmap logit, log w, log h, offset x, offset y.
+    -> (total, ce, size, off). ce: soft CE of the heatmap logits against gauss_target, the same
+    target as --loss gauss. size / off: L1 on log (w, h) and the in-cell centre offset, read at
+    each box's centre cell, as in centernet_loss."""
+    H, W, _ = out.shape
+    t = gauss_target(boxes, H, W, kappa, sigma_min).to(out.device).reshape(-1)
+    ce = -(torch.log_softmax(out[..., 0].float().reshape(-1), -1) * t).sum()
+    _, cells, size_t, off_t = centernet_targets(boxes, H, W, kappa, sigma_min)
+    iy = torch.tensor([c[0] for c in cells], device=out.device)
+    ix = torch.tensor([c[1] for c in cells], device=out.device)
+    at = out[iy, ix].float()
+    size = (at[:, 1:3] - size_t.to(out.device)).abs().sum(1).mean()
+    off = (at[:, 3:5] - off_t.to(out.device)).abs().sum(1).mean()
+    return ce + size_w * size + off_w * off, ce, size, off
+
+
 WIN_PAD, WIN_MIN, WIN_K = 2.0, 20, 0.6        # the eval pipeline's window pad, min HD cells, dat_k
 CROP_TOK = 400                                 # window tokens of the eval pipeline (crop_tok)
 NAT_PX = CROP_TOK * FACTOR * FACTOR            # native px that fill CROP_TOK at 1:1; crops never upsample
@@ -779,12 +796,14 @@ def main():
                          "track the GT-box density instead of being set by the focal term")
     ap.add_argument("--focal_w", type=float, default=0.5,
                     help="weight of the focal BCE (x100 inside head_loss); 0 = soft CE only")
-    ap.add_argument("--loss", choices=["ce_focal", "gauss", "centernet"], default="ce_focal",
+    ap.add_argument("--loss", choices=["ce_focal", "gauss", "centernet", "sm_centernet"], default="ce_focal",
                     help="ce_focal: softmax CE (+ focal BCE, --ce_weight / --focal_w) on the GT-box cells, "
                          "one output per cell. gauss: softmax CE on a size-adaptive Gaussian at each box "
                          "centre (--kappa, --sigma_min), one output per cell. centernet: 5 outputs per cell "
-                         "(heatmap, log w, log h, offset x, y); penalty-reduced focal on that Gaussian + "
-                         "--size_w x L1(log size) + --off_w x L1(offset) at the box centre cells (--head xattn)")
+                         "(heatmap, log w, log h, offset x, y); penalty-reduced focal on a Gaussian heatmap "
+                         "+ --size_w x L1(log size) + --off_w x L1(offset) at the box centre cells. "
+                         "sm_centernet: the same 5 outputs, but the heatmap is trained with the gauss soft "
+                         "CE instead of the focal (--head xattn for both)")
     ap.add_argument("--kappa", type=float, default=1 / 6, help="centernet: Gaussian sigma = kappa x box side")
     ap.add_argument("--sigma_min", type=float, default=0.5, help="centernet: sigma floor, cells")
     ap.add_argument("--size_w", type=float, default=0.1)
@@ -817,8 +836,9 @@ def main():
     ap.add_argument("--stagger", type=float, default=8.0,
                     help="seconds x local_rank to wait before the first forward (Triton compile)")
     args = ap.parse_args()
-    if args.loss == "centernet" and args.head != "xattn":
-        raise SystemExit("--loss centernet needs --head xattn")
+    wide = args.loss in ("centernet", "sm_centernet")
+    if wide and args.head != "xattn":
+        raise SystemExit(f"--loss {args.loss} needs --head xattn")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
@@ -863,7 +883,7 @@ def main():
     c_img, c_txt = f0.shape[-1], t0_.shape[-1]
     if args.head == "xattn":
         head = XAttnHead(c_img, c_txt, args.d, args.xlayers, args.xheads,
-                         n_out=5 if args.loss == "centernet" else 1).to(device)
+                         n_out=5 if wide else 1).to(device)
     else:
         head = WhereHead(c_img, c_txt, args.d).to(device)
     say(f"[where] head={args.head} d={args.d}: {sum(p.numel() for p in head.parameters()) / 1e6:.2f} M params; "
@@ -937,6 +957,13 @@ def main():
                 run_parts += torch.tensor([float(v) for v in parts])
                 run_mass += softmax_mass(logits, mask)
                 run_n += 1
+            elif args.loss == "sm_centernet":
+                loss, *parts = sm_centernet_loss(out, r["boxes"], args.kappa, args.sigma_min,
+                                                 args.size_w, args.off_w)
+                loss = loss / args.accum
+                run_parts += torch.tensor([float(v) for v in parts])
+                run_mass += softmax_mass(logits, mask)
+                run_n += 1
             else:
                 loss = head_loss(logits, mask, focal_w=args.focal_w, ce_weight=args.ce_weight,
                                  target=tgt) / args.accum
@@ -949,9 +976,9 @@ def main():
         sched.step()
         if step % 50 == 0:
             parts = ""
-            if args.loss == "centernet":
+            if wide:
                 h, sz, of = (run_parts / max(run_n, 1)).tolist()
-                parts = f"(heat {h:.3f} size {sz:.3f} off {of:.3f}) "
+                parts = f"({'heat' if args.loss == 'centernet' else 'ce'} {h:.3f} size {sz:.3f} off {of:.3f}) "
             say(f"[where] step {step}/{args.steps} loss {run_loss / 50:.3f} {parts}"
                 f"mass_in {run_mass / max(run_n, 1):.3f} lr {sched.get_last_lr()[0]:.2e} "
                 f"{(time.time() - t0) / step:.2f}s/step skipped {skipped}", flush=True)
@@ -971,9 +998,8 @@ def main():
                         where_layer=frozen.lm_layer, head_prefix=args.head_prefix,
                         head_type=args.head, d=args.d, layers=args.xlayers, heads=args.xheads,
                         lr_tok=args.lr_tok, loss=args.loss,
-                        n_out=5 if args.loss == "centernet" else 1,
-                        **(dict(kappa=args.kappa, sigma_min=args.sigma_min)
-                           if args.loss in ("centernet", "gauss") else {})))
+                        n_out=5 if wide else 1,
+                        **(dict(kappa=args.kappa, sigma_min=args.sigma_min) if args.loss != "ce_focal" else {})))
             barrier()
 
 
