@@ -351,38 +351,86 @@ def centernet_loss(out, boxes, kappa, sigma_min, size_w, off_w):
 
 
 WIN_PAD, WIN_MIN, WIN_K = 2.0, 20, 0.6        # the eval pipeline's window pad, min HD cells, dat_k
+CROP_TOK = 400                                 # window tokens of the eval pipeline (crop_tok)
+NAT_PX = CROP_TOK * FACTOR * FACTOR            # native px that fill CROP_TOK at 1:1; crops never upsample
+SIZE_C = (1.5, 2.0, 3.0)
 
 
-def pipeline_windows(out, hd_w, hd_h):
-    """The one window the eval pipeline opens (offset_feat_train.prepare / ldat_eval, n_win 1) for
-    this head output, xyxy fractions. mass: a 4-cell square at the top cell, padded to >= 20 HD
-    cells, rescaled to hold 0.6 of the map (softmax of the logits; a CenterNet head's sigmoid map,
-    normalised). A CenterNet head adds: mass+off (centred on top cell + regressed offset), size /
-    size+off (2 x the regressed size there, >= 20 HD cells, no mass rescale)."""
+def place(cx, cy, w, h):
+    """xyxy window of w x h (fractions, capped at 1) centred at (cx, cy), shifted inside the image."""
+    w, h = min(w, 1.0), min(h, 1.0)
+    cx = min(max(cx, w / 2), 1 - w / 2)
+    cy = min(max(cy, h / 2), 1 - h / 2)
+    return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+
+
+def native_floor(win, iw, ih):
+    """Grow `win` about its centre (aspect kept) until it holds NAT_PX native pixels: below that a
+    smaller window gets no finer, only fewer tokens."""
+    w, h = win[2] - win[0], win[3] - win[1]
+    a = min(NAT_PX / (iw * ih), 1.0)
+    if w * h >= a:
+        return win
+    s = math.sqrt(a / (w * h))
+    w, h = w * s, h * s
+    if w > 1:
+        w, h = 1.0, min(a, 1.0)
+    elif h > 1:
+        w, h = min(a, 1.0), 1.0
+    return place((win[0] + win[2]) / 2, (win[1] + win[3]) / 2, w, h)
+
+
+def regressed_box(out, cy, cx, H, W):
+    """CenterNet head: the box at cell (cy, cx), centre = cell + offset, size = exp(log size)."""
+    o = out[cy, cx].detach().float()
+    mx, my = (cx + float(o[3])) / W, (cy + float(o[4])) / H
+    bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+    return mx - bw / W / 2, my - bh / H / 2, mx + bw / W / 2, my + bh / H / 2
+
+
+def pipeline_windows(out, image):
+    """Candidate single windows (xyxy fractions) for this head output on `image`.
+    mass: the eval pipeline's window (offset_feat_train.prepare / ldat_eval, n_win 1): a 4-cell
+      square at the top cell, padded to >= 20 HD cells, rescaled to hold 0.6 of the softmax.
+    mass|nat: that window grown to the native floor (NAT_PX native px).
+    nat: just the native floor, a 640 px native square at the top cell: same size for every head,
+      so it scores the top cell alone.
+    CenterNet head also: smass / smass|nat (mass on the softmax of the heatmap logits; the
+      normalised sigmoid spreads over the background), nat+off (centred at cell + offset),
+      size<c>|nat (c x the regressed box, at least the native floor)."""
     import llava.model.where_dat as dat_mod
+    hd_w, hd_h = hd_size(image)
+    iw, ih = image.size
     cn = out.dim() == 3
     lg = (out[..., 0] if cn else out).detach().float()
     H, W = lg.shape
     cy, cx = divmod(int(lg.reshape(-1).argmax()), W)
-    m = torch.sigmoid(lg) if cn else torch.softmax(lg.reshape(-1), 0).reshape(H, W)
-    p = (m / m.sum()).tolist()
+    nat_w, nat_h = math.sqrt(NAT_PX) / iw, math.sqrt(NAT_PX) / ih
 
-    def mass(mx, my):
+    def mass(prob):
+        p = (prob / prob.sum()).tolist()
+        mx, my = cx + 0.5, cy + 0.5
         box = ((mx - 2) / W, (my - 2) / H, (mx + 2) / W, (my + 2) / H)
         win = dat_mod._where_pad_window(box, WIN_PAD, WIN_MIN, hd_w, hd_h)
         return dat_mod._wdat_adaptive_window(p, box, win, WIN_K)[0]
 
-    wins = {"mass": mass(cx + 0.5, cy + 0.5)}
+    soft = torch.softmax(lg.reshape(-1), 0).reshape(H, W)
+    wins = {}
     if cn:
-        o = out[cy, cx].detach().float()
-        ox, oy = cx + float(o[3]), cy + float(o[4])
-        bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
-
-        def size(mx, my):
-            box = ((mx - bw / 2) / W, (my - bh / 2) / H, (mx + bw / 2) / W, (my + bh / 2) / H)
-            return dat_mod._where_pad_window(box, WIN_PAD, WIN_MIN, hd_w, hd_h)
-
-        wins.update({"mass+off": mass(ox, oy), "size": size(cx + 0.5, cy + 0.5), "size+off": size(ox, oy)})
+        wins["mass"] = mass(torch.sigmoid(lg))
+        wins["mass|nat"] = native_floor(wins["mass"], iw, ih)
+        wins["smass"] = mass(soft)
+        wins["smass|nat"] = native_floor(wins["smass"], iw, ih)
+    else:
+        wins["mass"] = mass(soft)
+        wins["mass|nat"] = native_floor(wins["mass"], iw, ih)
+    wins["nat"] = place((cx + 0.5) / W, (cy + 0.5) / H, nat_w, nat_h)
+    if cn:
+        b = regressed_box(out, cy, cx, H, W)
+        bx, by = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        wins["nat+off"] = place(bx, by, nat_w, nat_h)
+        for c in SIZE_C:
+            wins[f"size{c:g}|nat"] = native_floor(place(bx, by, c * (b[2] - b[0]), c * (b[3] - b[1])), iw, ih)
     return wins
 
 
@@ -393,28 +441,91 @@ def union_box(boxes):
 
 class WinTally:
     """Per window mode, against the union of the GT boxes: its centre inside the window, the
-    whole box inside, and the median window area as a fraction of the image (the window always
-    gets the same tokens, so a smaller window is a finer one)."""
+    whole box inside, and medians of the window area (fraction of the image), of the tokens it
+    gets (min(CROP_TOK, native px / 32^2): crops never upsample) and of its resolution as a
+    fraction of native (1 = 1:1; finer only while the window holds more than NAT_PX)."""
 
     def __init__(self):
         self.d = {}
 
-    def add(self, wins, gt):
+    def add(self, wins, gt, iw, ih):
         cx, cy, e = (gt[0] + gt[2]) / 2, (gt[1] + gt[3]) / 2, 1e-6
         for k, w in wins.items():
-            s = self.d.setdefault(k, [0, 0, 0, []])
+            s = self.d.setdefault(k, [0, 0, 0, [], [], []])
             s[0] += 1
             s[1] += w[0] <= cx <= w[2] and w[1] <= cy <= w[3]
             s[2] += w[0] <= gt[0] + e and w[1] <= gt[1] + e and gt[2] <= w[2] + e and gt[3] <= w[3] + e
-            s[3].append((w[2] - w[0]) * (w[3] - w[1]))
+            a = (w[2] - w[0]) * (w[3] - w[1])
+            px = max(a * iw * ih, 1.0)
+            s[3].append(a)
+            s[4].append(min(CROP_TOK, px / (FACTOR * FACTOR)))
+            s[5].append(min(1.0, math.sqrt(NAT_PX / px)))
 
     def line(self):
+        med = lambda v: sorted(v)[len(v) // 2]
         out = []
-        for k, (n, c, f, a) in self.d.items():
-            a = sorted(a)
+        for k, (n, c, f, a, t, r) in self.d.items():
             out.append(f"{k}: centre in {100 * c / max(n, 1):.1f}%, box covered {100 * f / max(n, 1):.1f}%, "
-                       f"median area {100 * a[len(a) // 2]:.1f}%")
+                       f"median area {100 * med(a):.1f}% tok {med(t):.0f} res {med(r):.2f}")
         return "window " + "; ".join(out)
+
+
+def box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    return inter / max((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter, 1e-12)
+
+
+class BoxTally:
+    """CenterNet head only: the regressed box at the top cell against the GT box nearest its
+    centre. Mean IoU of three boxes at that centre: the 4-cell square every head writes, the
+    regressed box, and the GT box's own size (the ceiling set by the centre alone). Where the top
+    cell is inside the GT box: regressed IoU, mean |log size error| over w and h, and the Pearson
+    correlation of predicted vs GT log area (does the size track the object at all)."""
+
+    def __init__(self, cells=4):
+        self.cells = cells
+        self.n = self.n_in = 0
+        self.iou = [0.0, 0.0, 0.0]
+        self.iou_in = self.err_in = 0.0
+        self.la = []
+
+    def add(self, out, boxes):
+        lg = out[..., 0].detach().float()
+        H, W = lg.shape
+        cy, cx = divmod(int(lg.reshape(-1).argmax()), W)
+        b = regressed_box(out, cy, cx, H, W)
+        mx, my = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        g = min(boxes, key=lambda g: ((g[0] + g[2]) / 2 - mx) ** 2 + ((g[1] + g[3]) / 2 - my) ** 2)
+        gw, gh = g[2] - g[0], g[3] - g[1]
+        sq = place(mx, my, self.cells / W, self.cells / H)
+        self.iou[0] += box_iou(sq, g)
+        self.iou[1] += box_iou(b, g)
+        self.iou[2] += box_iou((mx - gw / 2, my - gh / 2, mx + gw / 2, my + gh / 2), g)
+        self.n += 1
+        if g[0] <= (cx + 0.5) / W <= g[2] and g[1] <= (cy + 0.5) / H <= g[3]:
+            self.n_in += 1
+            self.iou_in += box_iou(b, g)
+            pw, ph = b[2] - b[0], b[3] - b[1]
+            self.err_in += (abs(math.log(pw / max(gw, 1e-6))) + abs(math.log(ph / max(gh, 1e-6)))) / 2
+            self.la.append((math.log(pw * ph), math.log(max(gw * gh, 1e-12))))
+
+    def line(self):
+        n, ni = max(self.n, 1), max(self.n_in, 1)
+        r = float("nan")
+        if len(self.la) > 2:
+            px, gx = zip(*self.la)
+            mp, mg = sum(px) / len(px), sum(gx) / len(gx)
+            cov = sum((a - mp) * (b - mg) for a, b in self.la)
+            sp = math.sqrt(sum((a - mp) ** 2 for a in px))
+            sg = math.sqrt(sum((b - mg) ** 2 for b in gx))
+            r = cov / max(sp * sg, 1e-12)
+        return (f"regressed box (n={self.n}): IoU {self.cells}-cell square {self.iou[0] / n:.3f}, "
+                f"regressed {self.iou[1] / n:.3f}, GT size at its centre {self.iou[2] / n:.3f}; "
+                f"top cell in GT box {self.n_in}: regressed IoU {self.iou_in / ni:.3f}, "
+                f"|log size err| {self.err_in / ni:.2f} (x{math.exp(self.err_in / ni):.2f}), "
+                f"corr(log area) {r:.2f}")
 
 
 class CnPeakTally:
@@ -533,7 +644,7 @@ def eval_vstar(frozen, head, samples, min_cells, out_cells, out_path=None, tag="
     n = n_win = n_box = n_win3 = n_box3 = 0
     mass_sum = 0.0
     ious, rows, per_cat = [], [], {}
-    peaks, wins, cn_peaks = PeakTally(), WinTally(), CnPeakTally()
+    peaks, wins, cn_peaks, reg = PeakTally(), WinTally(), CnPeakTally(), BoxTally()
     for i, s in enumerate(samples):
         gt = gt_box_frac(s)
         if gt is None:
@@ -548,9 +659,10 @@ def eval_vstar(frozen, head, samples, min_cells, out_cells, out_path=None, tag="
         boxes = [(b[0] / iw, b[1] / ih, (b[0] + b[2]) / iw, (b[1] + b[3]) / ih) for b in s["bboxes"]]
         peaks.add(logits, boxes)
         hd_w, hd_h = hd_size(s["image"])
-        wins.add(pipeline_windows(out, hd_w, hd_h), gt)
+        wins.add(pipeline_windows(out, s["image"]), gt, iw, ih)
         if out.dim() == 3:
             cn_peaks.add(out, boxes)
+            reg.add(out, boxes)
         win = gt_window(gt, hd_w, hd_h, min_cells)
         tops = top_boxes(logits, 3, out_cells)
         hits = [box_hits(b, gt, win) for _, b in tops]
@@ -576,6 +688,7 @@ def eval_vstar(frozen, head, samples, min_cells, out_cells, out_path=None, tag="
     print(f"         V* {wins.line()}")
     if cn_peaks.n[1] + cn_peaks.n[2]:
         print(f"         V* {cn_peaks.line()}")
+        print(f"         V* {reg.line()}")
     if out_path:
         json.dump(rows, open(os.path.expanduser(out_path), "w"))
         print(f"[where] boxes -> {out_path}  (probe_whd_qwen35.py --hd_source ground_window --box_json ...)")
@@ -588,7 +701,7 @@ def eval_heldout(frozen, head, rows, min_cells, out_cells, tag=""):
     head.eval()
     n = n1 = n_win = n_box = 0
     mass_sum = mass_multi = 0.0
-    peaks, wins, cn_peaks = PeakTally(), WinTally(), CnPeakTally()
+    peaks, wins, cn_peaks, reg = PeakTally(), WinTally(), CnPeakTally(), BoxTally()
     for r in rows:
         try:
             img = Image.open(r["path"]).convert("RGB")
@@ -602,9 +715,10 @@ def eval_heldout(frozen, head, rows, min_cells, out_cells, tag=""):
         m = softmax_mass(logits, union)
         mass_sum += m
         peaks.add(logits, boxes)
-        wins.add(pipeline_windows(out, *hd_size(img)), union_box(boxes))
+        wins.add(pipeline_windows(out, img), union_box(boxes), *img.size)
         if out.dim() == 3:
             cn_peaks.add(out, boxes)
+            reg.add(out, boxes)
         if len(boxes) > 1:
             mass_multi += m
             continue
@@ -622,6 +736,7 @@ def eval_heldout(frozen, head, rows, min_cells, out_cells, tag=""):
     print(f"         held-out {wins.line()}")
     if cn_peaks.n[1] + cn_peaks.n[2]:
         print(f"         held-out {cn_peaks.line()}")
+        print(f"         held-out {reg.line()}")
     head.train()
 
 
