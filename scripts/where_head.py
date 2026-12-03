@@ -241,7 +241,7 @@ class XAttnHead(nn.Module):
     the words can see the whole map) + a learned 2-D position embedding so
     'left of' / 'second row' style phrases can be used. Per-cell logit at the end."""
 
-    def __init__(self, c_img, c_txt, d=384, layers=2, heads=6, max_hw=512):
+    def __init__(self, c_img, c_txt, d=384, layers=2, heads=6, max_hw=512, n_out=1):
         super().__init__()
         self.img_in = nn.Sequential(nn.LayerNorm(c_img), nn.Linear(c_img, d))
         self.txt_in = nn.Sequential(nn.LayerNorm(c_txt), nn.Linear(c_txt, d))
@@ -250,9 +250,13 @@ class XAttnHead(nn.Module):
         nn.init.normal_(self.row.weight, std=0.02)
         nn.init.normal_(self.col.weight, std=0.02)
         self.blocks = nn.ModuleList(XBlock(d, heads) for _ in range(layers))
-        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, n_out))
+        if n_out > 1:
+            with torch.no_grad():
+                self.out[-1].bias[0] = -2.19          # CenterNet: heatmap starts at sigmoid 0.1
 
     def forward(self, feat, txt):
+        """-> logits (H, W) for one output, else (H, W, n_out) with the logit in channel 0."""
         H, W, _ = feat.shape
         x = self.img_in(feat.float())
         n_pos = self.row.num_embeddings                        # 5 Mpx panoramas reach ~140 cells a side
@@ -263,7 +267,8 @@ class XAttnHead(nn.Module):
         t = self.txt_in(txt.float())[None]
         for blk in self.blocks:
             cells, t = blk(cells, t, H, W)
-        return self.out(cells)[0, :, 0].reshape(H, W)
+        o = self.out(cells)[0].reshape(H, W, -1)
+        return o[..., 0] if o.shape[-1] == 1 else o
 
 
 def cell_targets(box, H, W, dilate):
@@ -300,6 +305,143 @@ def head_loss(logits, mask, focal_w=0.5, ce_weight=1.0, target=None):
     pt = torch.where(m > 0, p, 1 - p)
     focal = (-(1 - pt) ** 2 * torch.log(pt.clamp(min=1e-6))).mean()
     return ce_weight * ce + focal_w * focal * 100.0
+
+
+def centernet_targets(boxes, H, W, kappa, sigma_min):
+    """CenterNet targets on the H x W cell grid for xyxy-fraction boxes. Heatmap (H, W): a
+    Gaussian per box at its centre, sigma = kappa x the box side in cells (>= sigma_min), max
+    over boxes, exactly 1 on each centre cell. Per box: its centre cell (row, col), log (w, h)
+    in cells, and the centre's offset inside that cell (x, y in [0, 1])."""
+    ys = torch.arange(H, dtype=torch.float32)[:, None] + 0.5
+    xs = torch.arange(W, dtype=torch.float32)[None, :] + 0.5
+    heat = torch.zeros(H, W)
+    cells, size, off = [], [], []
+    for x0, y0, x1, y1 in boxes:
+        mx, my = (x0 + x1) / 2 * W, (y0 + y1) / 2 * H
+        bw, bh = max((x1 - x0) * W, 1e-2), max((y1 - y0) * H, 1e-2)
+        sx, sy = max(kappa * bw, sigma_min), max(kappa * bh, sigma_min)
+        heat = torch.maximum(heat, torch.exp(-(xs - mx) ** 2 / (2 * sx ** 2) - (ys - my) ** 2 / (2 * sy ** 2)))
+        cx, cy = min(int(mx), W - 1), min(int(my), H - 1)
+        cells.append((cy, cx))
+        size.append((math.log(bw), math.log(bh)))
+        off.append((mx - cx, my - cy))
+    for cy, cx in cells:
+        heat[cy, cx] = 1.0
+    return heat, cells, torch.tensor(size), torch.tensor(off)
+
+
+def centernet_loss(out, boxes, kappa, sigma_min, size_w, off_w):
+    """out (H, W, 5): heatmap logit, log w, log h, offset x, offset y (cells).
+    -> (total, heat, size, off). heat: CenterNet's penalty-reduced focal (alpha 2, beta 4) on the
+    Gaussian heatmap, normalised by the box count; size / off: L1 on log (w, h) and on the
+    in-cell centre offset, read at each box's centre cell."""
+    H, W, _ = out.shape
+    tgt, cells, size_t, off_t = centernet_targets(boxes, H, W, kappa, sigma_min)
+    tgt = tgt.to(out.device)
+    p = torch.sigmoid(out[..., 0].float()).clamp(1e-4, 1 - 1e-4)
+    pos = tgt == 1
+    heat = -(((1 - p) ** 2 * p.log())[pos].sum()
+             + ((1 - tgt) ** 4 * p ** 2 * (1 - p).log())[~pos].sum()) / len(boxes)
+    iy = torch.tensor([c[0] for c in cells], device=out.device)
+    ix = torch.tensor([c[1] for c in cells], device=out.device)
+    at = out[iy, ix].float()
+    size = (at[:, 1:3] - size_t.to(out.device)).abs().sum(1).mean()
+    off = (at[:, 3:5] - off_t.to(out.device)).abs().sum(1).mean()
+    return heat + size_w * size + off_w * off, heat, size, off
+
+
+WIN_PAD, WIN_MIN, WIN_K = 2.0, 20, 0.6        # the eval pipeline's window pad, min HD cells, dat_k
+
+
+def pipeline_windows(out, hd_w, hd_h):
+    """The one window the eval pipeline opens (offset_feat_train.prepare / ldat_eval, n_win 1) for
+    this head output, xyxy fractions. mass: a 4-cell square at the top cell, padded to >= 20 HD
+    cells, rescaled to hold 0.6 of the map (softmax of the logits; a CenterNet head's sigmoid map,
+    normalised). A CenterNet head adds: mass+off (centred on top cell + regressed offset), size /
+    size+off (2 x the regressed size there, >= 20 HD cells, no mass rescale)."""
+    import llava.model.where_dat as dat_mod
+    cn = out.dim() == 3
+    lg = (out[..., 0] if cn else out).detach().float()
+    H, W = lg.shape
+    cy, cx = divmod(int(lg.reshape(-1).argmax()), W)
+    m = torch.sigmoid(lg) if cn else torch.softmax(lg.reshape(-1), 0).reshape(H, W)
+    p = (m / m.sum()).tolist()
+
+    def mass(mx, my):
+        box = ((mx - 2) / W, (my - 2) / H, (mx + 2) / W, (my + 2) / H)
+        win = dat_mod._where_pad_window(box, WIN_PAD, WIN_MIN, hd_w, hd_h)
+        return dat_mod._wdat_adaptive_window(p, box, win, WIN_K)[0]
+
+    wins = {"mass": mass(cx + 0.5, cy + 0.5)}
+    if cn:
+        o = out[cy, cx].detach().float()
+        ox, oy = cx + float(o[3]), cy + float(o[4])
+        bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+
+        def size(mx, my):
+            box = ((mx - bw / 2) / W, (my - bh / 2) / H, (mx + bw / 2) / W, (my + bh / 2) / H)
+            return dat_mod._where_pad_window(box, WIN_PAD, WIN_MIN, hd_w, hd_h)
+
+        wins.update({"mass+off": mass(ox, oy), "size": size(cx + 0.5, cy + 0.5), "size+off": size(ox, oy)})
+    return wins
+
+
+def union_box(boxes):
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+class WinTally:
+    """Per window mode, against the union of the GT boxes: its centre inside the window, the
+    whole box inside, and the median window area as a fraction of the image (the window always
+    gets the same tokens, so a smaller window is a finer one)."""
+
+    def __init__(self):
+        self.d = {}
+
+    def add(self, wins, gt):
+        cx, cy, e = (gt[0] + gt[2]) / 2, (gt[1] + gt[3]) / 2, 1e-6
+        for k, w in wins.items():
+            s = self.d.setdefault(k, [0, 0, 0, []])
+            s[0] += 1
+            s[1] += w[0] <= cx <= w[2] and w[1] <= cy <= w[3]
+            s[2] += w[0] <= gt[0] + e and w[1] <= gt[1] + e and gt[2] <= w[2] + e and gt[3] <= w[3] + e
+            s[3].append((w[2] - w[0]) * (w[3] - w[1]))
+
+    def line(self):
+        out = []
+        for k, (n, c, f, a) in self.d.items():
+            a = sorted(a)
+            out.append(f"{k}: centre in {100 * c / max(n, 1):.1f}%, box covered {100 * f / max(n, 1):.1f}%, "
+                       f"median area {100 * a[len(a) // 2]:.1f}%")
+        return "window " + "; ".join(out)
+
+
+class CnPeakTally:
+    """CenterNet head only: local maxima (3x3) of the sigmoid map above tau, per one- / multi-box
+    question, and how often every box centre lies within 2 cells of some peak."""
+
+    def __init__(self, tau=0.3):
+        self.tau = tau
+        self.n = {1: 0, 2: 0}
+        self.peaks = {1: 0, 2: 0}
+        self.cover = {1: 0, 2: 0}
+
+    def add(self, out, boxes):
+        y = torch.sigmoid(out[..., 0].detach().float())
+        H, W = y.shape
+        mp = F.max_pool2d(y[None, None], 3, 1, 1)[0, 0]
+        pk = torch.nonzero((y == mp) & (y > self.tau)).tolist()
+        k = 1 if len(boxes) == 1 else 2
+        self.n[k] += 1
+        self.peaks[k] += len(pk)
+        self.cover[k] += all(any(abs(r + 0.5 - (b[1] + b[3]) / 2 * H) <= 2.5
+                                 and abs(c + 0.5 - (b[0] + b[2]) / 2 * W) <= 2.5 for r, c in pk) for b in boxes)
+
+    def line(self):
+        f = lambda k: (f"{self.peaks[k] / max(self.n[k], 1):.2f} peaks, every box near a peak "
+                       f"{100 * self.cover[k] / max(self.n[k], 1):.0f}% (n={self.n[k]})")
+        return f"sigmoid peaks > {self.tau}: one-box {f(1)}; multi-box {f(2)}"
 
 
 def softmax_mass(logits, mask):
@@ -391,19 +533,24 @@ def eval_vstar(frozen, head, samples, min_cells, out_cells, out_path=None, tag="
     n = n_win = n_box = n_win3 = n_box3 = 0
     mass_sum = 0.0
     ious, rows, per_cat = [], [], {}
-    peaks = PeakTally()
+    peaks, wins, cn_peaks = PeakTally(), WinTally(), CnPeakTally()
     for i, s in enumerate(samples):
         gt = gt_box_frac(s)
         if gt is None:
             continue
         n += 1
         feat, txt = frozen.pair(s["image"], vstar_query(s, query))
-        logits = head(feat, txt)
+        out = head(feat, txt)
+        logits = out[..., 0] if out.dim() == 3 else out
         H, W = logits.shape
         mass_sum += softmax_mass(logits, cell_targets(gt, H, W, 0))
         iw, ih = s["image"].size
-        peaks.add(logits, [(b[0] / iw, b[1] / ih, (b[0] + b[2]) / iw, (b[1] + b[3]) / ih) for b in s["bboxes"]])
+        boxes = [(b[0] / iw, b[1] / ih, (b[0] + b[2]) / iw, (b[1] + b[3]) / ih) for b in s["bboxes"]]
+        peaks.add(logits, boxes)
         hd_w, hd_h = hd_size(s["image"])
+        wins.add(pipeline_windows(out, hd_w, hd_h), gt)
+        if out.dim() == 3:
+            cn_peaks.add(out, boxes)
         win = gt_window(gt, hd_w, hd_h, min_cells)
         tops = top_boxes(logits, 3, out_cells)
         hits = [box_hits(b, gt, win) for _, b in tops]
@@ -426,6 +573,9 @@ def eval_vstar(frozen, head, samples, min_cells, out_cells, out_path=None, tag="
     for c, (m, w, b) in sorted(per_cat.items()):
         print(f"         {c}: n={m} window {w} box {b}")
     print(f"         V* {peaks.line()}")
+    print(f"         V* {wins.line()}")
+    if cn_peaks.n[1] + cn_peaks.n[2]:
+        print(f"         V* {cn_peaks.line()}")
     if out_path:
         json.dump(rows, open(os.path.expanduser(out_path), "w"))
         print(f"[where] boxes -> {out_path}  (probe_whd_qwen35.py --hd_source ground_window --box_json ...)")
@@ -438,19 +588,23 @@ def eval_heldout(frozen, head, rows, min_cells, out_cells, tag=""):
     head.eval()
     n = n1 = n_win = n_box = 0
     mass_sum = mass_multi = 0.0
-    peaks = PeakTally()
+    peaks, wins, cn_peaks = PeakTally(), WinTally(), CnPeakTally()
     for r in rows:
         try:
             img = Image.open(r["path"]).convert("RGB")
         except Exception:
             continue
         n += 1
-        logits = head(*frozen.pair(img, r["q"]))
+        out = head(*frozen.pair(img, r["q"]))
+        logits = out[..., 0] if out.dim() == 3 else out
         boxes = r.get("boxes") or [r["box"]]
         union, _ = multi_targets(boxes, *logits.shape, 0)
         m = softmax_mass(logits, union)
         mass_sum += m
         peaks.add(logits, boxes)
+        wins.add(pipeline_windows(out, *hd_size(img)), union_box(boxes))
+        if out.dim() == 3:
+            cn_peaks.add(out, boxes)
         if len(boxes) > 1:
             mass_multi += m
             continue
@@ -465,6 +619,9 @@ def eval_heldout(frozen, head, rows, min_cells, out_cells, tag=""):
           f"in box {n_box}/{n1}; softmax mass on the GT-box cells {mass_sum / max(n, 1):.3f} "
           f"(multi-box {mass_multi / max(nm, 1):.3f})")
     print(f"         held-out {peaks.line()}")
+    print(f"         held-out {wins.line()}")
+    if cn_peaks.n[1] + cn_peaks.n[2]:
+        print(f"         held-out {cn_peaks.line()}")
     head.train()
 
 
@@ -491,6 +648,15 @@ def main():
                          "track the GT-box density instead of being set by the focal term")
     ap.add_argument("--focal_w", type=float, default=0.5,
                     help="weight of the focal BCE (x100 inside head_loss); 0 = soft CE only")
+    ap.add_argument("--loss", choices=["ce_focal", "centernet"], default="ce_focal",
+                    help="ce_focal: softmax CE (+ focal BCE, --ce_weight / --focal_w), one output per cell. "
+                         "centernet: 5 outputs per cell (heatmap, log w, log h, offset x, y); penalty-reduced "
+                         "focal on a size-adaptive Gaussian heatmap + --size_w x L1(log size) + --off_w x "
+                         "L1(offset) at the box centre cells (--head xattn)")
+    ap.add_argument("--kappa", type=float, default=1 / 6, help="centernet: Gaussian sigma = kappa x box side")
+    ap.add_argument("--sigma_min", type=float, default=0.5, help="centernet: sigma floor, cells")
+    ap.add_argument("--size_w", type=float, default=0.1)
+    ap.add_argument("--off_w", type=float, default=1.0)
     ap.add_argument("--txt_layer", type=int, default=15)
     ap.add_argument("--hd_cap", type=int, default=5017600)
     ap.add_argument("--attn", default="sdpa")
@@ -519,6 +685,8 @@ def main():
     ap.add_argument("--stagger", type=float, default=8.0,
                     help="seconds x local_rank to wait before the first forward (Triton compile)")
     args = ap.parse_args()
+    if args.loss == "centernet" and args.head != "xattn":
+        raise SystemExit("--loss centernet needs --head xattn")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
@@ -562,7 +730,8 @@ def main():
     f0, t0_ = frozen.pair(sample_image, "what colour is the cup?")
     c_img, c_txt = f0.shape[-1], t0_.shape[-1]
     if args.head == "xattn":
-        head = XAttnHead(c_img, c_txt, args.d, args.xlayers, args.xheads).to(device)
+        head = XAttnHead(c_img, c_txt, args.d, args.xlayers, args.xheads,
+                         n_out=5 if args.loss == "centernet" else 1).to(device)
     else:
         head = WhereHead(c_img, c_txt, args.d).to(device)
     say(f"[where] head={args.head} d={args.d}: {sum(p.numel() for p in head.parameters()) / 1e6:.2f} M params; "
@@ -604,6 +773,7 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / 100) * 0.5 * (1 + math.cos(math.pi * min(s, args.steps) / args.steps)))
     t0, seen, run_loss, run_mass, run_n, skipped = time.time(), 0, 0.0, 0.0, 0, 0
+    run_parts = torch.zeros(3)                                 # centernet: heat, size, offset
     for step in range(1, args.steps + 1):
         opt.zero_grad(set_to_none=True)
         for _ in range(args.accum):
@@ -616,11 +786,19 @@ def main():
                 except Exception:
                     skipped += 1
             feat, txt = frozen.pair(img, r["q"])
-            logits = train_head(feat, txt)
+            out = train_head(feat, txt)
+            logits = out[..., 0] if out.dim() == 3 else out
             mask, tgt = multi_targets(r["boxes"], *logits.shape, args.dilate)
             if mask.sum() == 0:
                 skipped += 1
-                loss = logits.sum() * 0.0                      # keep DDP's collective in step
+                loss = out.sum() * 0.0                         # keep DDP's collective in step
+            elif args.loss == "centernet":
+                loss, *parts = centernet_loss(out, r["boxes"], args.kappa, args.sigma_min,
+                                              args.size_w, args.off_w)
+                loss = loss / args.accum
+                run_parts += torch.tensor([float(v) for v in parts])
+                run_mass += softmax_mass(logits, mask)
+                run_n += 1
             else:
                 loss = head_loss(logits, mask, focal_w=args.focal_w, ce_weight=args.ce_weight,
                                  target=tgt) / args.accum
@@ -632,10 +810,15 @@ def main():
         opt.step()
         sched.step()
         if step % 50 == 0:
-            say(f"[where] step {step}/{args.steps} loss {run_loss / 50:.3f} "
+            parts = ""
+            if args.loss == "centernet":
+                h, sz, of = (run_parts / max(run_n, 1)).tolist()
+                parts = f"(heat {h:.3f} size {sz:.3f} off {of:.3f}) "
+            say(f"[where] step {step}/{args.steps} loss {run_loss / 50:.3f} {parts}"
                 f"mass_in {run_mass / max(run_n, 1):.3f} lr {sched.get_last_lr()[0]:.2e} "
                 f"{(time.time() - t0) / step:.2f}s/step skipped {skipped}", flush=True)
             run_loss, run_mass, run_n = 0.0, 0.0, 0
+            run_parts.zero_()
         if step % args.eval_every == 0 or step == args.steps:
             if main_rank:
                 if held:
@@ -649,7 +832,9 @@ def main():
                         hidden_size=frozen.backbone.hidden_size, factor=frozen.factor,
                         where_layer=frozen.lm_layer, head_prefix=args.head_prefix,
                         head_type=args.head, d=args.d, layers=args.xlayers, heads=args.xheads,
-                        lr_tok=args.lr_tok))
+                        lr_tok=args.lr_tok, loss=args.loss,
+                        n_out=5 if args.loss == "centernet" else 1,
+                        **(dict(kappa=args.kappa, sigma_min=args.sigma_min) if args.loss == "centernet" else {})))
             barrier()
 
 
