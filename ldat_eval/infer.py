@@ -58,6 +58,10 @@ class LDatRunner:
         sample_feat=False,
         win_full=False,
         edge_fix=False,
+        box_head_pt="",
+        box_c=2.0,
+        nat_floor=False,
+        box_density=False,
         model_family="qwen3_5",
         dtype=None,
     ):
@@ -90,6 +94,14 @@ class LDatRunner:
         # (left column ~8x the mean on HR-Bench 8K). edge_fix copies the next
         # inner row / column of the residual onto the outer ring.
         self.edge_fix = bool(edge_fix)
+        # CenterNet window: box_c x the box regressed by a 5-output where-head at its top cell
+        # (centre = cell + offset), instead of the pad / adaptive-mass rule. box_density: the
+        # window's density is that head's softmax too; otherwise the where-head's.
+        # nat_floor: the window is grown to crop_tok x factor^2 native pixels (a smaller window
+        # only loses tokens, crops never upsample) and the token grid follows the final window.
+        self.box_c = float(box_c)
+        self.nat_floor = bool(nat_floor)
+        self.box_density = bool(box_density)
         self.dev = device
         self.dtype = dtype or (torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32)
 
@@ -103,6 +115,9 @@ class LDatRunner:
         for p in self.model.parameters():
             p.requires_grad_(False)
         self._load_where_head(os.path.expanduser(where_head_pt))
+        self.box_head = self._load_box_head(os.path.expanduser(box_head_pt)) if box_head_pt else None
+        if self.box_head is not None and (self.n_win > 1 or self.win_full):
+            raise ValueError("box_head_pt: one window only (n_win 1, no win_full)")
 
         self.processor = AutoProcessor.from_pretrained(model_path, min_pixels=self.factor ** 2, max_pixels=self.lr_tok * self.factor ** 2)
         self.hr_processor = AutoProcessor.from_pretrained(model_path, min_pixels=self.factor ** 2, max_pixels=100_000_000)
@@ -164,7 +179,9 @@ class LDatRunner:
         print(f"[ldat] windows {geom}  lr_tok {self.lr_tok}  alpha {self.dat_alpha}  "
               f"ratio {self.dat_ratio}  k {self.dat_k}  where_layer {self.where_layer}  "
               f"sample {'feat' if self.sample_feat else 'pixel'}  head |w| {w:.3e}"
-              f"{'  edge_fix' if self.edge_fix else ''}",
+              f"{'  edge_fix' if self.edge_fix else ''}"
+              f"{f'  box x{self.box_c:g}' + ('  box density' if self.box_density else '') if self.box_head is not None else ''}"
+              f"{'  native floor' if self.nat_floor else ''}",
               flush=True)
 
     def _ensure_recurrent_fp32(self):
@@ -197,6 +214,39 @@ class LDatRunner:
         self.model.where_head.load_state_dict(sd)
         self.model.where_head.float().to(self.dev).eval()
         self.model.where_head.requires_grad_(False)
+
+    def _load_box_head(self, path):
+        from ldat_eval.checkpoints import load_head
+        sd, meta = load_head(path, self.backbone, kind="where", where_layer=self.where_layer)
+        n_out = int(sd["out.3.weight"].shape[0])
+        if n_out != 5:
+            raise ValueError(f"{path}: box head needs 5 outputs (CenterNet), got {n_out}")
+        hidden = self.backbone.hidden_size
+        head = dat_mod._WhereXAttnHead(hidden, hidden, d=meta.get("d", 384), layers=meta.get("layers", 2),
+                                       heads=meta.get("heads", 6), max_hw=512, n_out=n_out)
+        head.load_state_dict(sd)
+        head.float().to(self.dev).eval().requires_grad_(False)
+        return head
+
+    def _place(self, cx, cy, w, h):
+        """xyxy window of w x h (fractions, capped at 1) centred at (cx, cy), shifted inside the image."""
+        w, h = min(w, 1.0), min(h, 1.0)
+        cx, cy = min(max(cx, w / 2), 1 - w / 2), min(max(cy, h / 2), 1 - h / 2)
+        return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+
+    def _native_floor(self, win, iw, ih):
+        """`win` grown about its centre (aspect kept) to >= crop_tok x factor^2 native pixels."""
+        w, h = win[2] - win[0], win[3] - win[1]
+        a = min(self.crop_tok * self.factor ** 2 / (iw * ih), 1.0)
+        if w * h >= a:
+            return win
+        s = math.sqrt(a / (w * h))
+        w, h = w * s, h * s
+        if w > 1:
+            w, h = 1.0, a
+        elif h > 1:
+            w, h = a, 1.0
+        return self._place((win[0] + win[2]) / 2, (win[1] + win[3]) / 2, w, h)
 
     def _load_ldat(self, path):
         from ldat_eval.checkpoints import load_head
@@ -399,11 +449,17 @@ class LDatRunner:
         if cells.shape[0] != gh_l * gw_l:
             print(f"[ldat] where-head grid {cells.shape[0]} != {gh_l}x{gw_l}", flush=True)
             return None
-        logits = self.model.where_head(cells.reshape(gh_l, gw_l, -1), hs[int(torch.nonzero(is_img)[-1]) + 1:])
+        txt = hs[int(torch.nonzero(is_img)[-1]) + 1:]
+        logits = self.model.where_head(cells.reshape(gh_l, gw_l, -1), txt)
+        bout = None
+        if self.box_head is not None:
+            bout = self.box_head(cells.reshape(gh_l, gw_l, -1), txt).float()
+            if self.box_density:
+                logits = bout[..., 0]
         head_p = torch.softmax(logits.float().flatten(), 0).reshape(logits.shape)
         hd_w, hd_h = dat_mod._where_hd_size(image, thw, 3, 5017600, patch_size=self.ps, merge_size=self.ms)
         side = self._mosaic_side()
-        peaks = nms_peaks(logits, self.n_win, 4, 0.0)
+        peaks = nms_peaks(logits if bout is None else bout[..., 0], self.n_win, 4, 0.0)
         if not peaks:
             return None
         if self.win_full:
@@ -422,8 +478,19 @@ class LDatRunner:
             if side:
                 gh = gw = side
             lw = win
-            if self.dat_k > 0 and not self.win_full:
+            if bout is not None:
+                o = bout[cy, cx]
+                bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+                lw = self._place((cx + float(o[3])) / gw_l, (cy + float(o[4])) / gh_l,
+                                 self.box_c * bw / gw_l, self.box_c * bh / gh_l)
+            elif self.dat_k > 0 and not self.win_full:
                 lw = dat_mod._wdat_adaptive_window(p, box, win, self.dat_k)[0]
+            if self.nat_floor and not self.win_full:
+                lw = self._native_floor(lw, w_img, h_img)
+            if bout is not None or self.nat_floor:
+                px0, py0, px1, py1, gh, gw = crop_geometry(image, lw, tok_budget, factor=self.factor)
+                if side:
+                    gh = gw = side
             lx0, ly0 = int(lw[0] * w_img), int(lw[1] * h_img)
             lpx = (lx0, ly0, min(max(int(math.ceil(lw[2] * w_img)), lx0 + 1), w_img),
                    min(max(int(math.ceil(lw[3] * h_img)), ly0 + 1), h_img))

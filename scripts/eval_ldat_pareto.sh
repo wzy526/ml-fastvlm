@@ -84,8 +84,20 @@ fi
 if [[ "${EDGE_FIX:-0}" == "1" ]]; then
     pc_arg="${pc_arg},edge_fix=True"
 fi
+# BOX_PT: CenterNet where-head; the window is BOX_C x its regressed box (BOX_DENSITY=1: its
+# softmax is the density too). NAT_FLOOR=1: windows grown to CROP_TOK native tokens.
+if [[ -n "${BOX_PT:-}" ]]; then
+    pc_arg="${pc_arg},box_head_pt=${BOX_PT},box_c=${BOX_C:-2}"
+    if [[ "${BOX_DENSITY:-0}" == "1" ]]; then
+        pc_arg="${pc_arg},box_density=True"
+    fi
+fi
+if [[ "${NAT_FLOOR:-0}" == "1" ]]; then
+    pc_arg="${pc_arg},nat_floor=True"
+fi
 echo "[pareto] head=$LDAT_PT  prefix_cache=${PREFIX_CACHE:-0}  fast_prefix=${FAST_PREFIX:-0}  sample_feat=${SAMPLE_FEAT:-0}  edge_fix=${EDGE_FIX:-0}"
 echo "[pareto] alpha=$DAT_ALPHA  ratio=$DAT_RATIO  k=$DAT_K  win_full=${WIN_FULL:-0}  where_layer=$WHERE_LAYER  where=$WHERE_PT"
+echo "[pareto] box=${BOX_PT:-none}  box_c=${BOX_C:-2}  box_density=${BOX_DENSITY:-0}  nat_floor=${NAT_FLOOR:-0}"
 
 for tok in $TOKS; do
     for task in $TASKS; do

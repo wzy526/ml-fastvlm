@@ -58,6 +58,10 @@ class Qwen3_5_LDAT(lmms):
         sample_feat: bool = False,
         win_full: bool = False,
         edge_fix: bool = False,
+        box_head_pt: str = "",
+        box_c: float = 2.0,
+        nat_floor: bool = False,
+        box_density: bool = False,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -88,6 +92,10 @@ class Qwen3_5_LDAT(lmms):
             sample_feat=_flag(sample_feat),
             win_full=_flag(win_full),
             edge_fix=_flag(edge_fix),
+            box_head_pt=box_head_pt or "",
+            box_c=float(box_c),
+            nat_floor=_flag(nat_floor),
+            box_density=_flag(box_density),
         )
         self._tokenizer = self.runner.tok
         self.pretrained = pretrained

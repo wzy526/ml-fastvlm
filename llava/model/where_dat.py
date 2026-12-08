@@ -216,9 +216,10 @@ class _WhereXBlock(nn.Module):
 
 
 class _WhereXAttnHead(nn.Module):
-    """Same module as scripts/where_head.py XAttnHead (d=384, 2 layers, 6 heads)."""
+    """Same module as scripts/where_head.py XAttnHead (d=384, 2 layers, 6 heads).
+    n_out 5 (CenterNet heads): (H, W, 5) = heatmap logit, log w, log h (LR cells), offset x, y."""
 
-    def __init__(self, c_img, c_txt, d=384, layers=2, heads=6, max_hw=512):
+    def __init__(self, c_img, c_txt, d=384, layers=2, heads=6, max_hw=512, n_out=1):
         super().__init__()
         self.img_in = nn.Sequential(nn.LayerNorm(c_img), nn.Linear(c_img, d))
         self.txt_in = nn.Sequential(nn.LayerNorm(c_txt), nn.Linear(c_txt, d))
@@ -227,7 +228,7 @@ class _WhereXAttnHead(nn.Module):
         nn.init.normal_(self.row.weight, std=0.02)
         nn.init.normal_(self.col.weight, std=0.02)
         self.blocks = nn.ModuleList(_WhereXBlock(d, heads) for _ in range(layers))
-        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, n_out))
 
     def forward(self, feat, txt):
         H, W, _ = feat.shape
@@ -241,7 +242,8 @@ class _WhereXAttnHead(nn.Module):
         t = self.txt_in(txt.to(wd))[None]
         for blk in self.blocks:
             cells, t = blk(cells, t, H, W)
-        return self.out(cells)[0, :, 0].reshape(H, W)
+        o = self.out(cells)[0].reshape(H, W, -1)
+        return o[..., 0] if o.shape[-1] == 1 else o
 
 
 # Text placed between the question and the crop, in training and in
