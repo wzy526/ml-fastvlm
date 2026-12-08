@@ -11,6 +11,8 @@
 #   SMOKE=1 bash scripts/ablation/cn_downstream.sh    8 V* questions per row, /tmp only
 #   EVAL_NPROC=4 bash scripts/ablation/cn_downstream.sh    4 GPUs per run (when only 4 are idle)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+# V* comes from ~/data/vstar_bench (the training copy), not the Hub.
+python scripts/ablation/vstar_from_local.py
 WC=$A/heads/where_lm8_smcn.pt
 need "$WC"
 TASKS3="vstar_bench hrbench4k hrbench8k"

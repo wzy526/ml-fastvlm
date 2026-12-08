@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Download any ablation dataset that is not already in the default HF cache
-# (~/.cache/huggingface, where HR-Bench already sits). One process, so the mirror
-# is not hit by eight ranks at once. A dataset that loads offline is skipped.
+# Check which ablation datasets are already in ~/.cache/huggingface. A repo with
+# no local snapshot is reported and skipped: this script does not contact the mirror
+# (a 429 there blocks the whole 5-minute window). V* is loaded from ~/data/vstar_bench
+# by vstar_from_local.py instead.
 #   bash scripts/ablation/prefetch_data.sh
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -33,16 +34,14 @@ for d in sorted(glob.glob(f"{root}/lmms_eval/tasks/*vstar*") + glob.glob(f"{root
         if key in seen:
             continue
         seen.add(key)
+        hub = os.path.expanduser("~/.cache/huggingface/hub")
+        slug = "datasets--" + key[0].replace("/", "--")
         print(f"[prefetch] {key[0]} {key[1] or ''}", flush=True)
+        if not os.path.isdir(os.path.join(hub, slug)):
+            print(f"[prefetch]   no local snapshot {slug}; not contacting the mirror", flush=True)
+            continue
         offline(True)
-        try:
-            ds = load_dataset(*filter(None, key))
-        except Exception as exc:
-            print(f"[prefetch]   not cached ({type(exc).__name__}), downloading", flush=True)
-            offline(False)
-            ds = load_dataset(*filter(None, key))
-        else:
-            print("[prefetch]   cached", flush=True)
-        print(f"[prefetch]   {ds}", flush=True)
+        ds = load_dataset(*filter(None, key))
+        print(f"[prefetch]   cached  {ds}", flush=True)
 print("[prefetch] done, cache ~/.cache/huggingface")
 PY
