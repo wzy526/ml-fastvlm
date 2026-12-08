@@ -47,6 +47,7 @@ import random
 import re
 import sys
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -193,7 +194,10 @@ def sample_feat_map(fmap, dx, dy, gh, gw, s=1):
 
 LORA_TARGETS = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
 DAT_VARIANT = re.compile(r"(dr|ob)([0-9.]+)(?:a([0-9.]+))?")   # dr8 / ob8a0.9: DAT, ratio 8 (alpha 0.9), where-head / GT-box density
-ORACLE_RECT = re.compile(r"gb([0-9.]+)(u?)")    # gb2: crop of 2 x the GT box, >= native tokens; gb2u: no floor (upsampled)
+# gb2: crop of 2 x the GT box, >= native tokens; gb2u: no floor (upsampled). Box errors, drawn once per
+# question (shared by all cfgs): p centre = the where-head's top cell; nS centre + N(0, S) LR cells;
+# sS size x exp(N(0, S)). gb2upn1s0.4: top cell + 1-cell noise, size noise 0.4, no floor.
+ORACLE_RECT = re.compile(r"gb([0-9.]+)(u?)(p?)(?:n([0-9.]+))?(?:s([0-9.]+))?")
 GLOBAL_WARP = re.compile(r"g([wp])([0-9.]+)")   # gw0.8 / gp0.8: whole-image warp, alpha 0.8, GT-box / where-head density
 
 
@@ -767,6 +771,7 @@ def main():
             Wf, Hf = max(factor, int(W * sc) // factor * factor), max(factor, int(H * sc) // factor * factor)
             full = vit_image(image.resize((Wf, Hf), Image.BICUBIC)).permute(2, 0, 1)[None].float()
 
+        noise = np.random.default_rng(zlib.crc32(f"{row.get('path')}|{q}".encode())).standard_normal(3)
         wins = []
         for cy, cx in nms_peaks(logits, args.n_win, args.peak_dist, args.peak_tau):
             box = ((cx + 0.5 - 2) / gw_l, (cy + 0.5 - 2) / gh_l, (cx + 0.5 + 2) / gw_l, (cy + 0.5 + 2) / gh_l)
@@ -817,8 +822,15 @@ def main():
                 if (m or (g and g[1] == "w")) and row_box is None:
                     return None
                 if m:
-                    ext[c], ext[c + "_pts"] = rect_window(image, row_box, float(m[1]), not m[2],
-                                                          (px0, py0, px1, py1), gh, gw)
+                    bw, bh = row_box[2] - row_box[0], row_box[3] - row_box[1]
+                    mx, my = ((cx + 0.5) / gw_l, (cy + 0.5) / gh_l) if m[3] else \
+                        ((row_box[0] + row_box[2]) / 2, (row_box[1] + row_box[3]) / 2)
+                    if m[4]:
+                        mx, my = mx + float(m[4]) * noise[0] / gw_l, my + float(m[4]) * noise[1] / gh_l
+                    if m[5]:
+                        bw, bh = (v * math.exp(float(m[5]) * noise[2]) for v in (bw, bh))
+                    ext[c], ext[c + "_pts"] = rect_window(image, (mx - bw / 2, my - bh / 2, mx + bw / 2, my + bh / 2),
+                                                          float(m[1]), not m[2], (px0, py0, px1, py1), gh, gw)
                 elif g:
                     ext[c], ext[c + "_pts"] = global_warp(image, logits, row_box if g[1] == "w" else None,
                                                           float(g[2]), (px0, py0, px1, py1), gh, gw)
@@ -898,6 +910,12 @@ def main():
         if len(blocks) != len(wins) or any(b - a != w["gh"] * w["gw"] for (a, b), w in zip(blocks, wins)):
             return None
         extra = {}
+        if row_box is not None:             # top cell vs GT: (in box, centre distance in LR cells)
+            ty, tx = divmod(int(logits.argmax()), gw_l)
+            ux, uy = (tx + 0.5) / gw_l, (ty + 0.5) / gh_l
+            extra["cerr"] = (float(row_box[0] <= ux <= row_box[2] and row_box[1] <= uy <= row_box[3]),
+                             math.hypot((ux - (row_box[0] + row_box[2]) / 2) * gw_l,
+                                        (uy - (row_box[1] + row_box[3]) / 2) * gh_l))
         if "ldat" in cfgs:
             extra = dict(lr_map=cells.reshape(gh_l, gw_l, -1).permute(2, 0, 1)[None].float(),
                          head_p=torch.softmax(logits.float().flatten(), 0).reshape(logits.shape))
@@ -1110,6 +1128,7 @@ def main():
         acc = torch.zeros(1 + len(cfgs) + 2 * len(others) + 2, device=dev)
         ibs = torch.zeros(len(cfgs), device=dev)                 # inbox per cfg
         qacc = torch.zeros(len(qtypes), 1 + 2 * len(cfgs), device=dev)   # per question type: n, loss, inbox per cfg
+        cerrs = []
         for hi, row in enumerate(mine_held):
             try:
                 pr = prepare(row)
@@ -1117,6 +1136,8 @@ def main():
                 raise RuntimeError(f"Failed to prepare held-out image {row.get('path')}") from exc
             if pr is None:
                 continue
+            if "cerr" in pr:
+                cerrs.append(pr["cerr"])
             L, IB, mo = {}, {}, 0.0
             with torch.no_grad():
                 for c in cfgs:
@@ -1140,6 +1161,14 @@ def main():
             dist.all_reduce(acc)
             dist.all_reduce(ibs)
             dist.all_reduce(qacc)
+            parts = [None] * world
+            dist.all_gather_object(parts, cerrs)
+            cerrs = [e for p in parts for e in p]
+        if cerrs:
+            d = np.array([e[1] for e in cerrs])
+            say(f"[oft] where-head top cell vs GT: in box {np.mean([e[0] for e in cerrs]):.3f}  centre distance "
+                f"(LR cells) p25 {np.percentile(d, 25):.2f}  median {np.median(d):.2f}  p75 {np.percentile(d, 75):.2f}  "
+                f"mean {d.mean():.2f}")
         n = max(float(acc[0]), 1.0)
         say("[oft] inbox per cfg: " + "  ".join(f"{c} {float(ibs[i]) / n:.3f}" for i, c in enumerate(cfgs)))
         if len(qtypes) > 1:
