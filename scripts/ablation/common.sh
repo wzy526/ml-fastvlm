@@ -30,11 +30,9 @@ export LMMS_EVAL_DIR=${LMMS_EVAL_DIR:-$HOME/lmms-eval-oldvstar}
 export HRBENCH_SKIP_GPT_EVAL=1 PYTHONUNBUFFERED=1
 export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
 # V* and HR-Bench are cached; eight ranks asking the mirror get HTTP 429 and back off.
+# Leave HF_HOME unset: the cache is the default ~/.cache/huggingface (HR-Bench is already
+# there, datasets--DreamMr--HR-Bench). Pointing HF_HOME elsewhere hides it.
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1} HF_DATASETS_OFFLINE=${HF_DATASETS_OFFLINE:-1}
-# The cache is under ~/cache/hf; a shell without HF_HOME would look in ~/.cache and fail offline.
-if [[ -z "${HF_HOME:-}" && -d "$HOME/cache/hf" ]]; then
-    export HF_HOME=$HOME/cache/hf
-fi
 # eval_ldat_pareto.sh reads these; a value left in the shell would cut every row short.
 unset LIMIT NPROC
 # GPUs per lmms-eval run (the vGPU pool queues an 8-GPU request until 8 are idle).
