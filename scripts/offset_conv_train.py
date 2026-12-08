@@ -157,7 +157,7 @@ def load_rows(path, image_root, cap, seed):
         if not q or not a or not im:
             continue
         rows.append({"path": im if os.path.isabs(im) else os.path.join(os.path.expanduser(image_root), im),
-                     "q": q, "a": a, "box": b})
+                     "q": q, "a": a, "box": b, "qtype": s.get("qtype")})
         if len(rows) >= cap:
             break
     return rows

@@ -193,6 +193,8 @@ def sample_feat_map(fmap, dx, dy, gh, gw, s=1):
 
 LORA_TARGETS = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
 DAT_VARIANT = re.compile(r"(dr|ob)([0-9.]+)(?:a([0-9.]+))?")   # dr8 / ob8a0.9: DAT, ratio 8 (alpha 0.9), where-head / GT-box density
+ORACLE_RECT = re.compile(r"gb([0-9.]+)(u?)")    # gb2: crop of 2 x the GT box, >= native tokens; gb2u: no floor (upsampled)
+GLOBAL_WARP = re.compile(r"g([wp])([0-9.]+)")   # gw0.8 / gp0.8: whole-image warp, alpha 0.8, GT-box / where-head density
 
 
 class LoRALinear(nn.Module):
@@ -336,7 +338,10 @@ def main():
                     help="configs scored in held-out eval and accuracy mode (pixel run: crop,dat,pwarp); "
                          "zS = the crop window scaled by S about its centre, same tokens (z0.5 = 2x zoom in); "
                          "drR[aA] / obR[aA] = analytic DAT with ratio R (0: no floor), alpha A, density from the "
-                         "where-head / from the GT box (oracle; held-out rows need a box)")
+                         "where-head / from the GT box (oracle; held-out rows need a box); "
+                         "gbC[u] = crop of C x the GT box at the grid's aspect, grown to the grid's native "
+                         "pixels (u: not grown, upsampled); gwA / gpA = no window, the whole image warped "
+                         "with alpha A of the GT-box / where-head density")
     ap.add_argument("--supersample", type=int, default=2,
                     help="pwarp / ldat: sample at this x the output resolution, then bicubic anti-aliased downsample")
     ap.add_argument("--ldat_in", choices=["crop", "native", "lr"], default="crop",
@@ -543,10 +548,17 @@ def main():
         x0, y0 = int(win[0] * W), int(win[1] * H)
         x1 = min(max(int(math.ceil(win[2] * W)), x0 + 1), W)
         y1 = min(max(int(math.ceil(win[3] * H)), y0 + 1), H)
-        cw, ch = x1 - x0, y1 - y0
         nwin = (x0 / W, y0 / H, x1 / W, y1 / H)
         dx, dy = box_marginals(gt, nwin, alpha, ratio) if gt is not None else \
             dat_mod._wdat_marginals(p, nwin, alpha, ratio)
+        return warp_tokens(image, (x0, y0, x1, y1), dx, dy, px, gh, gw)
+
+    def warp_tokens(image, region, dx, dy, px, gh, gw):
+        """Inverse-CDF warp of the pixel region (x0, y0, x1, y1) by the axis densities dx / dy onto a
+        gh x gw grid -> (merged tokens (gh*gw, C), cell centres (gh, gw, 2) in px's [-1, 1] coords)."""
+        W, H = image.size
+        x0, y0, x1, y1 = region
+        cw, ch = x1 - x0, y1 - y0
         xe = [x0 + e * cw for e in dat_mod._wdat_inv_cdf_edges(dx, gw)]
         ye = [y0 + e * ch for e in dat_mod._wdat_inv_cdf_edges(dy, gh)]
         out = Image.new("RGB", (gw * factor, gh * factor))
@@ -561,6 +573,40 @@ def main():
         gy, gx = torch.meshgrid((cy - px[1]) / (px[3] - px[1]) * 2 - 1, (cx - px[0]) / (px[2] - px[0]) * 2 - 1,
                                 indexing="ij")
         return vit_image(out).reshape(gh * gw, -1), torch.stack([gx, gy], -1).float()
+
+    def rect_window(image, gt, c, floor, px, gh, gw):
+        """Oracle region crop (gbC / gbCu): the smallest rectangle of the grid's aspect holding c x
+        the GT box, centred on it; floor: grown until it holds gh x gw tokens natively (no upsampling).
+        -> (tokens (gh*gw, C), cell centres (gh, gw, 2) in px's [-1, 1] coords)."""
+        W, H = image.size
+        a = gw / gh
+        w = max(c * (gt[2] - gt[0]) * W, a * c * (gt[3] - gt[1]) * H, 1.0)
+        h = w / a
+        if floor:
+            w, h = (v * max(1.0, math.sqrt(gh * gw * factor * factor / (w * h))) for v in (w, h))
+        w, h = min(w, W), min(h, H)
+        mx, my = (gt[0] + gt[2]) / 2 * W, (gt[1] + gt[3]) / 2 * H
+        x0, y0 = min(max(mx - w / 2, 0.0), W - w), min(max(my - h / 2, 0.0), H - h)
+        x1, y1 = x0 + w, y0 + h
+        crop = image.crop((int(x0), int(y0), max(int(math.ceil(x1)), int(x0) + 1),
+                           max(int(math.ceil(y1)), int(y0) + 1)))
+        z = vit_image(crop.resize((gw * factor, gh * factor), Image.BICUBIC)).reshape(gh * gw, -1)
+        ux = x0 + (torch.arange(gw, device=dev) + 0.5) / gw * w
+        uy = y0 + (torch.arange(gh, device=dev) + 0.5) / gh * h
+        gy, gx = torch.meshgrid((uy - px[1]) / (px[3] - px[1]) * 2 - 1, (ux - px[0]) / (px[2] - px[0]) * 2 - 1,
+                                indexing="ij")
+        return z, torch.stack([gx, gy], -1).float()
+
+    def global_warp(image, logits, gt, alpha, px, gh, gw, G=256):
+        """No window (gwA / gpA): the whole image inverse-CDF warped onto the gh x gw grid, axis densities
+        (1 - alpha) uniform + alpha from the GT box (gt) or from the where-head softmax (gt None)."""
+        W, H = image.size
+        full = (0.0, 0.0, 1.0, 1.0)
+        if gt is not None:
+            dx, dy = box_marginals(gt, full, alpha, 0, G)
+        else:
+            dx, dy = dat_mod._wdat_marginals(dat_mod._wdat_softmax(logits.float().tolist()), full, alpha, 0, G)
+        return warp_tokens(image, (0, 0, W, H), dx, dy, px, gh, gw)
 
     def aa_down(img, Ho, Wo):
         """(1, 3, Ho*s, Wo*s) supersampled -> (3, Ho, Wo): bicubic anti-aliased, like PIL's resize
@@ -766,6 +812,16 @@ def main():
                 ext[c], ext[c + "_pts"] = dat_window(image, win, box, logits, (px0, py0, px1, py1), gh, gw,
                                                      ratio=float(m[2]), alpha=float(m[3]) if m[3] else None,
                                                      gt=row_box if m[1] == "ob" else None)
+            for c in cfgs:
+                m, g = ORACLE_RECT.fullmatch(c), GLOBAL_WARP.fullmatch(c)
+                if (m or (g and g[1] == "w")) and row_box is None:
+                    return None
+                if m:
+                    ext[c], ext[c + "_pts"] = rect_window(image, row_box, float(m[1]), not m[2],
+                                                          (px0, py0, px1, py1), gh, gw)
+                elif g:
+                    ext[c], ext[c + "_pts"] = global_warp(image, logits, row_box if g[1] == "w" else None,
+                                                          float(g[2]), (px0, py0, px1, py1), gh, gw)
             if "pwarp" in cfgs or "ldat" in cfgs:
                 lpx, lcrop = (px0, py0, px1, py1), crop
                 if "ldat" in cfgs and args.ldat_win == "dat":
@@ -876,7 +932,8 @@ def main():
             return [w["dat"] for w in pr["wins"]], [w["dat_pts"] for w in pr["wins"]], 0.0
         if cfg == "half":
             return [w["half"] for w in pr["wins"]], [ref_grid(w["gh"], w["gw"], dev) for w in pr["wins"]], 0.0
-        if re.fullmatch(r"z[0-9.]+", cfg) or DAT_VARIANT.fullmatch(cfg):
+        if re.fullmatch(r"z[0-9.]+", cfg) or DAT_VARIANT.fullmatch(cfg) or ORACLE_RECT.fullmatch(cfg) \
+                or GLOBAL_WARP.fullmatch(cfg):
             return [w[cfg] for w in pr["wins"]], [w[cfg + "_pts"] for w in pr["wins"]], 0.0
         zs, ps_, mo = [], [], 0.0
         if cfg == "ldat":
@@ -1043,6 +1100,7 @@ def main():
 
     key = args.train_cfg
     others = [c for c in cfgs if c != key]
+    qtypes = sorted({r.get("qtype") or "-" for r in held})
 
     def evaluate(step):
         head.eval()
@@ -1051,6 +1109,7 @@ def main():
         # n, loss per cfg, (key better, key worse) vs each other cfg, inbox(key), |off|(key)
         acc = torch.zeros(1 + len(cfgs) + 2 * len(others) + 2, device=dev)
         ibs = torch.zeros(len(cfgs), device=dev)                 # inbox per cfg
+        qacc = torch.zeros(len(qtypes), 1 + 2 * len(cfgs), device=dev)   # per question type: n, loss, inbox per cfg
         for hi, row in enumerate(mine_held):
             try:
                 pr = prepare(row)
@@ -1075,11 +1134,20 @@ def main():
                 v += [float(L[key] < L[c] - 1e-4), float(L[key] > L[c] + 1e-4)]
             acc += torch.tensor(v + [IB[key], mo], device=dev)
             ibs += torch.tensor([IB[c] for c in cfgs], device=dev)
+            qacc[qtypes.index(row.get("qtype") or "-")] += torch.tensor(
+                [1.0] + [L[c] for c in cfgs] + [IB[c] for c in cfgs], device=dev)
         if ddp:
             dist.all_reduce(acc)
             dist.all_reduce(ibs)
+            dist.all_reduce(qacc)
         n = max(float(acc[0]), 1.0)
         say("[oft] inbox per cfg: " + "  ".join(f"{c} {float(ibs[i]) / n:.3f}" for i, c in enumerate(cfgs)))
+        if len(qtypes) > 1:
+            for qi, qt in enumerate(qtypes):
+                nq = max(float(qacc[qi, 0]), 1.0)
+                say(f"[oft] qtype {qt} n={int(qacc[qi, 0])}: " + "  ".join(
+                    f"{c} {float(qacc[qi, 1 + i]) / nq:.4f} (in {float(qacc[qi, 1 + len(cfgs) + i]) / nq:.2f})"
+                    for i, c in enumerate(cfgs)))
         msg = "  ".join(f"{c} {acc[1 + i] / n:.4f}" for i, c in enumerate(cfgs))
         cmp = "  ".join(f"{key} vs {c} {int(acc[1 + len(cfgs) + 2 * j])}/{int(acc[2 + len(cfgs) + 2 * j])} "
                         f"p={sign_p(int(acc[1 + len(cfgs) + 2 * j]), int(acc[2 + len(cfgs) + 2 * j])):.3f}"
