@@ -33,6 +33,8 @@ export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1} HF_DATASETS_OFFLINE=${HF_DATASETS_OFFLINE:-1}
 # eval_ldat_pareto.sh reads these; a value left in the shell would cut every row short.
 unset LIMIT NPROC
+# GPUs per lmms-eval run (the vGPU pool queues an 8-GPU request until 8 are idle).
+EVAL_NPROC=${EVAL_NPROC:-8}
 
 M2=$E/checkpoint-1000
 W2=$E/loc/where_lm8_ce20.pt
@@ -69,7 +71,7 @@ ev() {
     say "eval $row $*"
     env MODEL_PATH="$M2" WHERE_PT="$W2" LDAT_PT="$H2" CROP_TOK=400 N_WIN=1 GRID=0 TOKS=640 \
         DAT_ALPHA=0.8 DAT_K=0.6 DAT_RATIO=0 WIN_FULL=0 WHERE_LAYER=8 \
-        FAST_PREFIX=1 PREFIX_CACHE=0 SAMPLE_FEAT=0 TASKS="$TASKS_ABL" PORT="$PORT" \
+        FAST_PREFIX=1 PREFIX_CACHE=0 SAMPLE_FEAT=0 TASKS="$TASKS_ABL" PORT="$PORT" NPROC="$EVAL_NPROC" \
         "$@" OUT="$A/$row" bash scripts/eval_ldat_pareto.sh >> "$L/$row.log" 2>&1
     PORT=$((PORT + 10))
 }

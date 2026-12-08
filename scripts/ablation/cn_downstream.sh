@@ -9,6 +9,7 @@
 #                  everything; the density head was trained on the main where-head's maps)
 # CenterNet "ties" if cn_box* is within ~1-2 points of cn_nat, the fair baseline.
 #   SMOKE=1 bash scripts/ablation/cn_downstream.sh    8 V* questions per row, /tmp only
+#   EVAL_NPROC=4 bash scripts/ablation/cn_downstream.sh    4 GPUs per run (when only 4 are idle)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 WC=$A/heads/where_lm8_smcn.pt
 need "$WC"
@@ -30,7 +31,7 @@ if [[ "${SMOKE:-0}" == 1 ]]; then
         # shellcheck disable=SC2086
         env MODEL_PATH="$M2" WHERE_PT="$W2" LDAT_PT="$H2" CROP_TOK=400 N_WIN=1 GRID=0 TOKS=640 \
             DAT_ALPHA=0.8 DAT_K=0.6 DAT_RATIO=0 WIN_FULL=0 WHERE_LAYER=8 FAST_PREFIX=1 PREFIX_CACHE=0 \
-            SAMPLE_FEAT=0 TASKS=vstar_bench LIMIT=8 PORT="$PORT" ${OVR[$row]} OUT="$out" \
+            SAMPLE_FEAT=0 TASKS=vstar_bench LIMIT=8 PORT="$PORT" NPROC="$EVAL_NPROC" ${OVR[$row]} OUT="$out" \
             bash scripts/eval_ldat_pareto.sh > "$L/smoke_cn_$row.log" 2>&1
         PORT=$((PORT + 10))
         [ -n "$(find "$out" -name '*results.json' -print -quit 2>/dev/null)" ] \
