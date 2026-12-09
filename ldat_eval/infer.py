@@ -62,6 +62,8 @@ class LDatRunner:
         box_c=2.0,
         nat_floor=False,
         box_density=False,
+        box_union_tau=0.0,
+        box_union_k=4,
         model_family="qwen3_5",
         dtype=None,
     ):
@@ -102,6 +104,12 @@ class LDatRunner:
         self.box_c = float(box_c)
         self.nat_floor = bool(nat_floor)
         self.box_density = bool(box_density)
+        # box_union_tau > 0: the window is the union of box_c x the regressed boxes at up to
+        # box_union_k heatmap peaks (>= 2 cells apart, softmax >= tau x the top peak's), so
+        # a question about several objects gets one window over all of them.
+        self.box_union_tau = float(box_union_tau)
+        self.box_union_k = max(int(box_union_k), 1)
+        self.n_union_peaks = [0] * (self.box_union_k + 1)
         self.dev = device
         self.dtype = dtype or (torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32)
 
@@ -181,6 +189,7 @@ class LDatRunner:
               f"sample {'feat' if self.sample_feat else 'pixel'}  head |w| {w:.3e}"
               f"{'  edge_fix' if self.edge_fix else ''}"
               f"{f'  box x{self.box_c:g}' + ('  box density' if self.box_density else '') if self.box_head is not None else ''}"
+              f"{f'  union tau {self.box_union_tau:g} k {self.box_union_k}' if self.box_head is not None and self.box_union_tau > 0 else ''}"
               f"{'  native floor' if self.nat_floor else ''}",
               flush=True)
 
@@ -479,10 +488,21 @@ class LDatRunner:
                 gh = gw = side
             lw = win
             if bout is not None:
-                o = bout[cy, cx]
-                bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
-                lw = self._place((cx + float(o[3])) / gw_l, (cy + float(o[4])) / gh_l,
-                                 self.box_c * bw / gw_l, self.box_c * bh / gh_l)
+                bps = [(cy, cx)]
+                if self.box_union_tau > 0:
+                    bps = nms_peaks(bout[..., 0], self.box_union_k, 2, self.box_union_tau)
+                    self.n_union_peaks[len(bps)] += 1
+                    n = sum(self.n_union_peaks)
+                    if n % 50 == 0:
+                        print(f"[ldat] union peaks per sample (1..{self.box_union_k}): "
+                              f"{self.n_union_peaks[1:]} of {n}", flush=True)
+                bs = []
+                for by, bx in bps:
+                    o = bout[by, bx]
+                    bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+                    bs.append(self._place((bx + float(o[3])) / gw_l, (by + float(o[4])) / gh_l,
+                                          self.box_c * bw / gw_l, self.box_c * bh / gh_l))
+                lw = (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs))
             elif self.dat_k > 0 and not self.win_full:
                 lw = dat_mod._wdat_adaptive_window(p, box, win, self.dat_k)[0]
             if self.nat_floor and not self.win_full:

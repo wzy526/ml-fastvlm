@@ -62,6 +62,8 @@ class Qwen3_5_LDAT(lmms):
         box_c: float = 2.0,
         nat_floor: bool = False,
         box_density: bool = False,
+        box_union_tau: float = 0.0,
+        box_union_k: int = 4,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -96,6 +98,8 @@ class Qwen3_5_LDAT(lmms):
             box_c=float(box_c),
             nat_floor=_flag(nat_floor),
             box_density=_flag(box_density),
+            box_union_tau=float(box_union_tau),
+            box_union_k=int(box_union_k),
         )
         self._tokenizer = self.runner.tok
         self.pretrained = pretrained
