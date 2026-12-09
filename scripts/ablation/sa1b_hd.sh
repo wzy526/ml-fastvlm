@@ -7,13 +7,16 @@
 # 1. data      build_sa1b_small_qa.py --tasks color,relpos,count,pick on N_IMAGES SA-1B images
 #              (Grounding DINO + SA-1B masks), 8 shards; 1000 images split off as the eval json
 # 2. head      where_sm_centernet.sh's recipe (same loss / steps / lr), its three jsons + this one
+#              (<= 20000 rows, as many as VisCoT)
 #              -> $A/heads/where_lm8_smcn_hd.pt
 # 3. centre    old and new CenterNet head on 90% of the eval json's rows, per target, by target count
 # 4. downstream cn_union25 with the new head (V*, HR-Bench 4K / 8K), next to comp_qlas / cn_union25
 #   SMOKE=1 bash scripts/ablation/sa1b_hd.sh    100 images, one training step, /tmp only
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 CAP=${CAP:-$OSS_DATA/sft_data/llava_sa1b_caption_pretrain.json}
-N_IMAGES=${N_IMAGES:-120000}
+# The head sees 2100 x 4 x 8 = 67k samples over all four jsons; 30k images give ~1-2 x 10^4 rows,
+# more than its share.
+N_IMAGES=${N_IMAGES:-30000}
 WC=$A/heads/where_lm8_smcn.pt
 DATA=("$OSS_DATA/extra_0916/viscot_bbox.train.json" "$OSS_DATA/extra_1018/refcoco_bbox.json"
       "$OSS_DATA/extra_1018/coco_small_bbox.json")
@@ -78,7 +81,7 @@ WH=$A/heads/where_lm8_smcn_hd.pt
 if [ ! -f "$WH" ]; then
     say "train the softmax CenterNet with sa1b_hd"
     torchrun --nproc_per_node 8 --master_port "$PORT" scripts/where_head.py --model_path "$M2" \
-        --train_json "${DATA[@]}" "$QH" --max_per_json 20000 40000 60000 60000 --head xattn --d 384 \
+        --train_json "${DATA[@]}" "$QH" --max_per_json 20000 40000 60000 20000 --head xattn --d 384 \
         --eval_query question --feat lm:8 "${SM[@]}" --steps 2100 --eval_every 700 --save "$WH" \
         > "$L/where_smcn_hd.log" 2>&1
     PORT=$((PORT + 10))
