@@ -287,6 +287,90 @@ def nms_peaks(logits, k, dist_cells, tau):
     return out
 
 
+def _place(cx, cy, w, h):
+    """xyxy window of w x h (fractions, capped at 1) centred at (cx, cy), shifted inside the image."""
+    w, h = min(w, 1.0), min(h, 1.0)
+    cx, cy = min(max(cx, w / 2), 1 - w / 2), min(max(cy, h / 2), 1 - h / 2)
+    return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+
+
+def _floor(win, a):
+    """`win` grown about its centre (aspect kept) to area fraction >= a, as ldat_eval's native floor."""
+    w, h = win[2] - win[0], win[3] - win[1]
+    if w * h >= a:
+        return win
+    s = math.sqrt(a / (w * h))
+    w, h = w * s, h * s
+    if w > 1:
+        w, h = 1.0, a
+    elif h > 1:
+        w, h = a, 1.0
+    return _place((win[0] + win[2]) / 2, (win[1] + win[3]) / 2, w, h)
+
+
+def _iou(a, b):
+    i = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i
+    return i / max(u, 1e-12)
+
+
+def centre_error(gt, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4):
+    """Localisation error vs the GT box (xyxy fractions); distances in LR cells.
+    side: GT box's longer side. Where-head top cell: centre in box, cell overlaps box, distance.
+    CenterNet (bout (H, W, 5), else None): top-cell centre = cell + offset, in box / distance /
+    IoU of its regressed box; any of the union peaks (tau, k) in box; the cn_union window
+    (union of c x the boxes, native floor) holds the GT centre / the whole GT box."""
+    gx, gy = (gt[0] + gt[2]) / 2, (gt[1] + gt[3]) / 2
+    inb = lambda x, y: float(gt[0] <= x <= gt[2] and gt[1] <= y <= gt[3])
+    dist = lambda x, y: math.hypot((x - gx) * gw, (y - gy) * gh)
+    ty, tx = divmod(int(logits.argmax()), gw)
+    ux, uy = (tx + 0.5) / gw, (ty + 0.5) / gh
+    e = dict(side=max((gt[2] - gt[0]) * gw, (gt[3] - gt[1]) * gh), w_in=inb(ux, uy), w_dist=dist(ux, uy),
+             w_cell=float(_iou((tx / gw, ty / gh, (tx + 1) / gw, (ty + 1) / gh), gt) > 0))
+    if bout is None:
+        return e
+    bout = bout.float()
+
+    def box(by, bx):
+        o = bout[by, bx]
+        bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+        return (bx + float(o[3])) / gw, (by + float(o[4])) / gh, bw / gw, bh / gh
+
+    ty, tx = divmod(int(bout[..., 0].argmax()), gw)
+    cx, cy, bw, bh = box(ty, tx)
+    peaks = [box(r, q) for r, q in nms_peaks(bout[..., 0], k, 2, tau)]
+    win = [_place(px, py, c * pw, ph * c) for px, py, pw, ph in peaks]
+    win = _floor((min(b[0] for b in win), min(b[1] for b in win),
+                  max(b[2] for b in win), max(b[3] for b in win)), floor_a)
+    e.update(c_in=inb(cx, cy), c_dist=dist(cx, cy),
+             c_iou=_iou((cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2), gt),
+             c_any=max(inb(px, py) for px, py, _, _ in peaks), c_np=float(len(peaks)),
+             c_win=float(win[0] <= gx <= win[2] and win[1] <= gy <= win[3]),
+             c_cover=float(win[0] <= gt[0] and win[1] <= gt[1] and win[2] >= gt[2] and win[3] >= gt[3]))
+    return e
+
+
+def centre_error_lines(errs):
+    """Summary of centre_error dicts: all, then by GT side (< 1, 1-3, >= 3 LR cells)."""
+    out = []
+    for name, lo, hi in (("all", 0, 1e9), ("side<1", 0, 1), ("side1-3", 1, 3), ("side>=3", 3, 1e9)):
+        g = [e for e in errs if lo <= e["side"] < hi]
+        if not g:
+            continue
+        m = lambda key: np.mean([e[key] for e in g])
+        d = np.array([e["w_dist"] for e in g])
+        s = (f"{name} n={len(g)}: where-head top cell in box {m('w_in'):.3f} overlaps box {m('w_cell'):.3f} "
+             f"dist med {np.median(d):.2f} (<=1 {np.mean(d <= 1):.2f}, >3 {np.mean(d > 3):.2f})")
+        if "c_in" in g[0]:
+            d = np.array([e["c_dist"] for e in g])
+            s += (f" | CenterNet centre in box {m('c_in'):.3f} dist med {np.median(d):.2f} "
+                  f"(<=1 {np.mean(d <= 1):.2f}, >3 {np.mean(d > 3):.2f}) box IoU {m('c_iou'):.3f}; "
+                  f"union peaks {m('c_np'):.2f}, any in box {m('c_any'):.3f}; "
+                  f"union window holds centre {m('c_win'):.3f} covers box {m('c_cover'):.3f}")
+        out.append(s)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model_path", required=True)
@@ -294,6 +378,9 @@ def main():
     ap.add_argument("--where_layer", type=int, default=8)
     ap.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     ap.add_argument("--where_head_pt", required=True)
+    ap.add_argument("--box_head_pt", default="",
+                    help="5-output CenterNet where-head: held-out eval also prints its centre / box / window "
+                         "error vs GT (diagnostic only, windows still come from --where_head_pt)")
     ap.add_argument("--train_json", default=None)
     ap.add_argument("--held_from_train", type=int, default=3000)
     ap.add_argument("--image_root", default="~/sft_data/train_split")
@@ -468,6 +555,16 @@ def main():
     model.where_head.float().eval()
     for p in model.where_head.parameters():
         p.requires_grad_(False)
+    box_head = None
+    if args.box_head_pt:
+        bsd, bmeta = load_head(args.box_head_pt, backbone, kind="where", where_layer=args.where_layer)
+        if int(bsd["out.3.weight"].shape[0]) != 5:
+            raise ValueError(f"{args.box_head_pt}: box head needs 5 outputs (CenterNet)")
+        box_head = dat_mod._WhereXAttnHead(
+            backbone.hidden_size, backbone.hidden_size, d=bmeta.get("d", 384), layers=bmeta.get("layers", 2),
+            heads=bmeta.get("heads", 6), max_hw=512, n_out=5)
+        box_head.load_state_dict(bsd)
+        box_head.float().to(dev).eval().requires_grad_(False)
     processor = AutoProcessor.from_pretrained(args.model_path, min_pixels=factor ** 2, max_pixels=args.lr_tok * factor ** 2)
     hr_processor = AutoProcessor.from_pretrained(args.model_path, min_pixels=factor ** 2, max_pixels=100_000_000)
     tok = hr_processor.tokenizer
@@ -764,6 +861,9 @@ def main():
         if cells.shape[0] != gh_l * gw_l:
             return None
         logits = model.where_head(cells.reshape(gh_l, gw_l, -1), hs[int(torch.nonzero(is_img)[-1]) + 1:])
+        bout = None
+        if box_head is not None and row_box is not None:
+            bout = box_head(cells.reshape(gh_l, gw_l, -1).float(), hs[int(torch.nonzero(is_img)[-1]) + 1:].float())
         hd_w, hd_h = dat_mod._where_hd_size(image, thw, 3, 5017600, patch_size=ps, merge_size=ms)
         full = None
         if need_hr and args.hr_source == "full":
@@ -910,14 +1010,11 @@ def main():
         if len(blocks) != len(wins) or any(b - a != w["gh"] * w["gw"] for (a, b), w in zip(blocks, wins)):
             return None
         extra = {}
-        if row_box is not None:             # top cell vs GT: (in box, centre distance in LR cells)
-            ty, tx = divmod(int(logits.argmax()), gw_l)
-            ux, uy = (tx + 0.5) / gw_l, (ty + 0.5) / gh_l
-            extra["cerr"] = (float(row_box[0] <= ux <= row_box[2] and row_box[1] <= uy <= row_box[3]),
-                             math.hypot((ux - (row_box[0] + row_box[2]) / 2) * gw_l,
-                                        (uy - (row_box[1] + row_box[3]) / 2) * gh_l))
+        if row_box is not None:
+            extra["cerr"] = centre_error(row_box, logits, bout, gh_l, gw_l,
+                                         min(args.crop_tok * factor ** 2 / float(W * H), 1.0))
         if "ldat" in cfgs:
-            extra = dict(lr_map=cells.reshape(gh_l, gw_l, -1).permute(2, 0, 1)[None].float(),
+            extra.update(lr_map=cells.reshape(gh_l, gw_l, -1).permute(2, 0, 1)[None].float(),
                          head_p=torch.softmax(logits.float().flatten(), 0).reshape(logits.shape))
         return dict(wins=wins, ids=ids, mm=mm, pos3d=pos3d, rope_deltas=rope_deltas, P=P, blocks=blocks,
                     emb=embed(ids), lr_emb=lr_emb, img_pos=img_pos, W=W, H=H, box=row_box, **extra)
@@ -1165,10 +1262,12 @@ def main():
             dist.all_gather_object(parts, cerrs)
             cerrs = [e for p in parts for e in p]
         if cerrs:
-            d = np.array([e[1] for e in cerrs])
-            say(f"[oft] where-head top cell vs GT: in box {np.mean([e[0] for e in cerrs]):.3f}  centre distance "
+            d = np.array([e["w_dist"] for e in cerrs])
+            say(f"[oft] where-head top cell vs GT: in box {np.mean([e['w_in'] for e in cerrs]):.3f}  centre distance "
                 f"(LR cells) p25 {np.percentile(d, 25):.2f}  median {np.median(d):.2f}  p75 {np.percentile(d, 75):.2f}  "
                 f"mean {d.mean():.2f}")
+            for line in centre_error_lines(cerrs):
+                say(f"[oft] centre error {line}")
         n = max(float(acc[0]), 1.0)
         say("[oft] inbox per cfg: " + "  ".join(f"{c} {float(ibs[i]) / n:.3f}" for i, c in enumerate(cfgs)))
         if len(qtypes) > 1:
