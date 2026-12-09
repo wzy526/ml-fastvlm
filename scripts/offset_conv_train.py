@@ -156,8 +156,10 @@ def load_rows(path, image_root, cap, seed):
         im = im[0] if isinstance(im, list) else im
         if not q or not a or not im:
             continue
+        bs = [[float(v) for v in x] for x in (s.get("bboxes") or [b])
+              if isinstance(x, (list, tuple)) and len(x) == 4]
         rows.append({"path": im if os.path.isabs(im) else os.path.join(os.path.expanduser(image_root), im),
-                     "q": q, "a": a, "box": b, "qtype": s.get("qtype")})
+                     "q": q, "a": a, "box": b, "boxes": bs or [b], "qtype": s.get("qtype")})
         if len(rows) >= cap:
             break
     return rows

@@ -314,19 +314,24 @@ def _iou(a, b):
     return i / max(u, 1e-12)
 
 
-def centre_error(gt, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4):
-    """Localisation error vs the GT box (xyxy fractions); distances in LR cells.
-    side: GT box's longer side. Where-head top cell: centre in box, cell overlaps box, distance.
-    CenterNet (bout (H, W, 5), else None): top-cell centre = cell + offset, in box / distance /
-    IoU of its regressed box; any of the union peaks (tau, k) in box; the cn_union window
-    (union of c x the boxes, native floor) holds the GT centre / the whole GT box."""
-    gx, gy = (gt[0] + gt[2]) / 2, (gt[1] + gt[3]) / 2
-    inb = lambda x, y: float(gt[0] <= x <= gt[2] and gt[1] <= y <= gt[3])
-    dist = lambda x, y: math.hypot((x - gx) * gw, (y - gy) * gh)
+def centre_error(gts, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4):
+    """Localisation error vs the GT boxes of one question (one per target, xyxy fractions);
+    distances in LR cells, to the nearest target. n: targets; side: the longest target side.
+    Where-head top cell: in some box, overlapping some box, distance.
+    CenterNet (bout (H, W, 5), else None): top-cell centre = cell + offset, in some box / distance /
+    IoU of its regressed box with the nearest target; the union peaks (tau, k): count, share of
+    targets found (a peak in the box or <= 1 cell from its centre), all found; the cn_union window
+    (union of c x the peaks' boxes, native floor): share of target centres inside, all targets
+    fully inside, area (image fraction)."""
+    cs = [((g[0] + g[2]) / 2, (g[1] + g[3]) / 2) for g in gts]
+    inb = lambda x, y, g: g[0] <= x <= g[2] and g[1] <= y <= g[3]
+    dists = lambda x, y: [math.hypot((x - gx) * gw, (y - gy) * gh) for gx, gy in cs]
     ty, tx = divmod(int(logits.argmax()), gw)
     ux, uy = (tx + 0.5) / gw, (ty + 0.5) / gh
-    e = dict(side=max((gt[2] - gt[0]) * gw, (gt[3] - gt[1]) * gh), w_in=inb(ux, uy), w_dist=dist(ux, uy),
-             w_cell=float(_iou((tx / gw, ty / gh, (tx + 1) / gw, (ty + 1) / gh), gt) > 0))
+    cell = (tx / gw, ty / gh, (tx + 1) / gw, (ty + 1) / gh)
+    e = dict(n=len(gts), side=max(max((g[2] - g[0]) * gw, (g[3] - g[1]) * gh) for g in gts),
+             w_in=float(any(inb(ux, uy, g) for g in gts)), w_dist=min(dists(ux, uy)),
+             w_cell=float(any(_iou(cell, g) > 0 for g in gts)))
     if bout is None:
         return e
     bout = bout.float()
@@ -342,31 +347,39 @@ def centre_error(gt, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4):
     win = [_place(px, py, c * pw, ph * c) for px, py, pw, ph in peaks]
     win = _floor((min(b[0] for b in win), min(b[1] for b in win),
                   max(b[2] for b in win), max(b[3] for b in win)), floor_a)
-    e.update(c_in=inb(cx, cy), c_dist=dist(cx, cy),
-             c_iou=_iou((cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2), gt),
-             c_any=max(inb(px, py) for px, py, _, _ in peaks), c_np=float(len(peaks)),
-             c_win=float(win[0] <= gx <= win[2] and win[1] <= gy <= win[3]),
-             c_cover=float(win[0] <= gt[0] and win[1] <= gt[1] and win[2] >= gt[2] and win[3] >= gt[3]))
+    d = dists(cx, cy)
+    near = gts[int(np.argmin(d))]
+    found = [any(inb(px, py, g) or dists(px, py)[i] <= 1 for px, py, _, _ in peaks)
+             for i, g in enumerate(gts)]
+    e.update(c_in=float(any(inb(cx, cy, g) for g in gts)), c_dist=min(d),
+             c_iou=_iou((cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2), near),
+             c_np=float(len(peaks)), c_rec=float(np.mean(found)), c_all=float(all(found)),
+             c_win=float(np.mean([win[0] <= gx <= win[2] and win[1] <= gy <= win[3] for gx, gy in cs])),
+             c_cover=float(all(win[0] <= g[0] and win[1] <= g[1] and win[2] >= g[2] and win[3] >= g[3]
+                               for g in gts)),
+             c_area=(win[2] - win[0]) * (win[3] - win[1]))
     return e
 
 
 def centre_error_lines(errs):
-    """Summary of centre_error dicts: all, then by GT side (< 1, 1-3, >= 3 LR cells)."""
+    """Summary of centre_error dicts: all, then by target count (1, 2, 3+)."""
     out = []
-    for name, lo, hi in (("all", 0, 1e9), ("side<1", 0, 1), ("side1-3", 1, 3), ("side>=3", 3, 1e9)):
-        g = [e for e in errs if lo <= e["side"] < hi]
+    for name, lo, hi in (("all", 0, 99), ("1 target", 1, 2), ("2 targets", 2, 3), ("3+ targets", 3, 99)):
+        g = [e for e in errs if lo <= e["n"] < hi]
         if not g:
             continue
         m = lambda key: np.mean([e[key] for e in g])
         d = np.array([e["w_dist"] for e in g])
-        s = (f"{name} n={len(g)}: where-head top cell in box {m('w_in'):.3f} overlaps box {m('w_cell'):.3f} "
-             f"dist med {np.median(d):.2f} (<=1 {np.mean(d <= 1):.2f}, >3 {np.mean(d > 3):.2f})")
+        s = (f"{name} n={len(g)} (side med {np.median([e['side'] for e in g]):.2f}): where-head top cell "
+             f"in box {m('w_in'):.3f} overlaps box {m('w_cell'):.3f} dist med {np.median(d):.2f} "
+             f"(<=1 {np.mean(d <= 1):.2f}, >3 {np.mean(d > 3):.2f})")
         if "c_in" in g[0]:
             d = np.array([e["c_dist"] for e in g])
             s += (f" | CenterNet centre in box {m('c_in'):.3f} dist med {np.median(d):.2f} "
                   f"(<=1 {np.mean(d <= 1):.2f}, >3 {np.mean(d > 3):.2f}) box IoU {m('c_iou'):.3f}; "
-                  f"union peaks {m('c_np'):.2f}, any in box {m('c_any'):.3f}; "
-                  f"union window holds centre {m('c_win'):.3f} covers box {m('c_cover'):.3f}")
+                  f"union peaks {m('c_np'):.2f}, targets found {m('c_rec'):.3f}, all found {m('c_all'):.3f}; "
+                  f"union window holds centres {m('c_win'):.3f} covers all {m('c_cover'):.3f} "
+                  f"area {m('c_area'):.3f}")
         out.append(s)
     return out
 
@@ -1011,7 +1024,8 @@ def main():
             return None
         extra = {}
         if row_box is not None:
-            extra["cerr"] = centre_error(row_box, logits, bout, gh_l, gw_l,
+            gts = [row_box] if args.composite else (row.get("boxes") or [row_box])
+            extra["cerr"] = centre_error(gts, logits, bout, gh_l, gw_l,
                                          min(args.crop_tok * factor ** 2 / float(W * H), 1.0))
         if "ldat" in cfgs:
             extra.update(lr_map=cells.reshape(gh_l, gw_l, -1).permute(2, 0, 1)[None].float(),

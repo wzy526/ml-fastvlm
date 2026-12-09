@@ -7,8 +7,12 @@ match the SA-1B mask with the best IoU -> questions whose answers come from the 
 
   color   "What is the color of the {phrase}?"  4 options, answer = dominant colour of the mask pixels
   relpos  "Is the {a} on the left or right side of the {b}?"  2 options, from the box centres
+  count   "How many {phrase}s are there in the image?"  4 options; a phrase detected 2..10 times, every
+          instance confident and small (--tasks count)
+  pick    "Which one is {colour}: the a, the b, or the c?"  3-4 single objects of distinct colours (--tasks pick)
 
-Rows are LLaVA json with "bbox" (normalised x0 y0 x1 y1 of the target / the pair's union) and "mc": true
+Rows are LLaVA json with "bboxes" (one normalised x0 y0 x1 y1 per target, <= --max_targets), "bbox" (their
+union) and "mc": true
 (offset_conv_train.load_rows then keeps the whole prompt with its options). V* images are excluded by dHash.
 
   # 8 GPUs, one shard each, then merge
@@ -198,6 +202,21 @@ def detect(model, processor, img, phrases, device, thr, text_thr):
             for s, b, l in zip(res["scores"].tolist(), res["boxes"].tolist(), labels)]
 
 
+def plural(phrase):
+    *head, w = phrase.split()
+    irregular = {"person": "people", "man": "men", "woman": "women", "child": "children", "foot": "feet",
+                 "mouse": "mice", "sheep": "sheep", "fish": "fish", "glasses": "glasses"}
+    if w in irregular:
+        w = irregular[w]
+    elif w.endswith(("s", "x", "z", "ch", "sh")):
+        w += "es"
+    elif w.endswith("y") and w[-2:-1] not in "aeiou":
+        w = w[:-1] + "ies"
+    else:
+        w += "s"
+    return " ".join(head + [w])
+
+
 def mc(question, options, gt, rng):
     opts = list(options)
     rng.shuffle(opts)
@@ -227,7 +246,8 @@ def build_shard(args):
     fout = open(out_path, "a")
     stats = {"img": 0, "skip_vstar": 0, "no_mask": 0, "no_np": 0, "raw": 0, "mapped": 0, "multi": 0, "low": 0,
              "big": 0, "tiny": 0, "small": 0, "no_mask_match": 0, "targets": 0, "color": 0, "relpos": 0,
-             "labels": []}
+             "count": 0, "pick": 0, "labels": []}
+    tasks = set(args.tasks.split(","))
     for n, s in enumerate(data):
         im = s.get("image")
         im = im[0] if isinstance(im, list) else im
@@ -277,32 +297,42 @@ def build_shard(args):
             if all(not (d[2] == k[2] and same_obj(d[1], k[1])) for k in keep):
                 keep.append(d)
         s_lr = math.sqrt(min(1.0, LR_PIXELS / float(W * H)))
+        small = lambda b: args.min_lr_side <= max(b[2] - b[0], b[3] - b[1]) * s_lr <= args.max_lr_side
         per = {}
         for d in keep:
             per.setdefault(d[2], []).append(d)
-        cands = []
+        cands, groups = [], []
         for p, ds in per.items():
             if ds[0][0] < args.min_score:
                 stats["low"] += 1
                 continue
             if any(d[0] >= args.unique_ratio * ds[0][0] for d in ds[1:]):
                 stats["multi"] += 1
+                # count: every instance confident (>= unique_ratio x the top), none in the unsure
+                # band below, all small, 2..max_targets of them
+                inst = [d for d in ds if d[0] >= args.unique_ratio * ds[0][0]]
+                if ("count" in tasks and 2 <= len(inst) <= args.max_targets
+                        and not any(args.count_gap * ds[0][0] <= d[0] < args.unique_ratio * ds[0][0] for d in ds)
+                        and all(small(d[1]) for d in inst)):
+                    groups.append((p, [d[1] for d in inst]))
                 continue
             b = ds[0][1]
-            side_lr = max(b[2] - b[0], b[3] - b[1]) * s_lr
-            if args.min_lr_side <= side_lr <= args.max_lr_side:
+            if small(b):
                 cands.append((p, b))
             else:
+                side_lr = max(b[2] - b[0], b[3] - b[1]) * s_lr
                 stats["big" if side_lr > args.max_lr_side else "tiny"] += 1
-        if not cands:
+        if not cands and not groups:
             continue
         stats["small"] += len(cands)
         ann = json.load(open(side))
         iw, ih = ann.get("image", {}).get("width", W), ann.get("image", {}).get("height", H)
         sx, sy = iw / W, ih / H
         img_m = img if (iw, ih) == (W, H) else img.resize((iw, ih))
-        rows = []
-        for p, b in cands:
+
+        def match(b):
+            """Best SA-1B mask for detector box b (image px) -> (annotation, normalised xyxy), or
+            (None, the detector box normalised)."""
             bb = [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]
             best, bi = None, 0.0
             inner, ia = None, 0.0
@@ -320,13 +350,21 @@ def build_shard(args):
             if (best is None or bi < args.min_mask_iou) and inner is not None:
                 best, bi = inner, args.min_mask_iou
             if best is None or bi < args.min_mask_iou:
-                stats["no_mask_match"] += 1
-                rows.append({"_target": (p, [b[0] / W, b[1] / H, b[2] / W, b[3] / H])})
-                continue
+                return None, [b[0] / W, b[1] / H, b[2] / W, b[3] / H]
             x, y, w, h = best["bbox"]
-            tb = [x / iw, y / ih, (x + w) / iw, (y + h) / ih]
+            return best, [x / iw, y / ih, (x + w) / iw, (y + h) / ih]
+
+        rows, targets = [], []                     # targets: (phrase, box, colour or None)
+        for p, b in cands:
+            best, tb = match(b)
+            if best is None:
+                stats["no_mask_match"] += 1
+                targets.append((p, tb, None))
+                continue
             stats["targets"] += 1
+            colour = None
             if not (set(p.split()) & COLOR_WORDS):
+                x, y, w, h = best["bbox"]
                 m = rle_mask(best["segmentation"])
                 x0, y0 = int(x), int(y)
                 x1, y1 = max(int(math.ceil(x + w)), x0 + 1), max(int(math.ceil(y + h)), y0 + 1)
@@ -336,30 +374,54 @@ def build_shard(args):
                     names = color_name(pix[:: max(1, len(pix) // 2000)])
                     top = max(set(names), key=names.count)
                     if names.count(top) / len(names) >= args.color_frac:
-                        pool = [c for c in COLORS if c != top and c not in CONFUSE[top]]
-                        q, a = mc(f"What is the color of the {p}?", [top] + rng.sample(pool, 3), top, rng)
-                        rows.append({"q": q, "a": a, "bbox": tb, "qtype": "color", "phrase": p})
-            rows.append({"_target": (p, tb)})
-        targets = [r["_target"] for r in rows if "_target" in r]
-        rows = [r for r in rows if "_target" not in r]
+                        colour = top
+                        if "color" in tasks:
+                            pool = [c for c in COLORS if c != top and c not in CONFUSE[top]]
+                            q, a = mc(f"What is the color of the {p}?", [top] + rng.sample(pool, 3), top, rng)
+                            rows.append({"q": q, "a": a, "boxes": [tb], "qtype": "color", "phrase": p})
+            targets.append((p, tb, colour))
         rows = [r for r in rows if r["qtype"] != "color"] + rng.sample(
             [r for r in rows if r["qtype"] == "color"], min(2, sum(r["qtype"] == "color" for r in rows)))
         pairs = [(t1, t2) for i, t1 in enumerate(targets) for t2 in targets[i + 1:]
                  if abs((t1[1][0] + t1[1][2]) - (t2[1][0] + t2[1][2])) / 2 > args.relpos_sep]
-        if pairs:
-            (pa, ba), (pb, bb2) = rng.choice(pairs)
+        if "relpos" in tasks and pairs:
+            (pa, ba, _), (pb, bb2, _) = rng.choice(pairs)
             if rng.random() < 0.5:
                 (pa, ba), (pb, bb2) = (pb, bb2), (pa, ba)
             gt = "left" if (ba[0] + ba[2]) < (bb2[0] + bb2[2]) else "right"
             q, a = mc(f"Is the {pa} on the left or right side of the {pb}?", ["left", "right"], gt, rng)
-            u = [min(ba[0], bb2[0]), min(ba[1], bb2[1]), max(ba[2], bb2[2]), max(ba[3], bb2[3])]
-            rows.append({"q": q, "a": a, "bbox": u, "qtype": "relpos", "phrase": f"{pa} | {pb}"})
+            rows.append({"q": q, "a": a, "boxes": [ba, bb2], "qtype": "relpos", "phrase": f"{pa} | {pb}"})
+        if groups:                                 # count: every instance is a target
+            p, bs = rng.choice(groups)
+            n = len(bs)
+            opts = [str(n)] + [str(v) for v in rng.sample([v for v in range(max(1, n - 3), n + 4) if v != n], 3)]
+            q, a = mc(f"How many {plural(p)} are there in the image?", opts, str(n), rng)
+            rows.append({"q": q, "a": a, "boxes": [match(b)[1] for b in bs], "qtype": "count", "phrase": p})
+        # pick: 3-4 single objects of distinct, not confusable colours; the question names them all
+        chosen = []
+        if "pick" in tasks:
+            coloured = [t for t in targets if t[2]]
+            rng.shuffle(coloured)
+            for t in coloured:
+                if all(t[2] != c[2] and t[2] not in CONFUSE[c[2]] for c in chosen):
+                    chosen.append(t)
+                if len(chosen) == 4:
+                    break
+        if len(chosen) >= 3:
+            gt = rng.choice(chosen)
+            names = [f"the {t[0]}" for t in chosen]
+            listed = ", ".join(names[:-1]) + f", or {names[-1]}"
+            q, a = mc(f"Which one is {gt[2]}: {listed}?", [t[0] for t in chosen], gt[0], rng)
+            rows.append({"q": q, "a": a, "boxes": [t[1] for t in chosen], "qtype": "pick",
+                         "phrase": " | ".join(t[0] for t in chosen)})
         for r in rows:
             stats[r["qtype"]] += 1
+            bs = r["boxes"][:args.max_targets]
+            u = [min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)]
             fout.write(json.dumps({"image": im, "conversations": [
                 {"from": "human", "value": "<image>\n" + r["q"]}, {"from": "gpt", "value": r["a"]}],
-                "bbox": [round(v, 5) for v in r["bbox"]], "mc": True, "qtype": r["qtype"],
-                "phrase": r["phrase"], "src": "sa1b_small"}) + "\n")
+                "bbox": [round(v, 5) for v in u], "bboxes": [[round(v, 5) for v in b] for b in bs],
+                "mc": True, "qtype": r["qtype"], "phrase": r["phrase"], "src": "sa1b_small"}) + "\n")
         fout.flush()
         if n % 200 == 0:
             print(f"[sa1b_qa] shard {args.shard}: {n}/{len(data)} {stats}", flush=True)
@@ -371,6 +433,14 @@ def merge(args):
     for f in sorted(glob.glob(os.path.join(args.out_dir, "shard_*.jsonl"))):
         rows += [json.loads(line) for line in open(f)]
     random.Random(args.seed).shuffle(rows)
+    if args.eval_out:                              # split by image: no eval image is seen in training
+        ims = sorted({r["image"] for r in rows})
+        random.Random(args.seed + 1).shuffle(ims)
+        held = set(ims[:args.eval_images])
+        ev = [r for r in rows if r["image"] in held]
+        rows = [r for r in rows if r["image"] not in held]
+        json.dump(ev, open(os.path.expanduser(args.eval_out), "w"))
+        print(f"[sa1b_qa] eval: {len(ev)} rows from {len(held)} images -> {args.eval_out}")
     json.dump(rows, open(os.path.expanduser(args.out), "w"))
     by = {}
     for r in rows:
@@ -406,6 +476,12 @@ def main():
                     help="no IoU match: the largest mask >= 90%% inside the box covering >= this of the box")
     ap.add_argument("--color_frac", type=float, default=0.5)
     ap.add_argument("--relpos_sep", type=float, default=0.08, help="min |centre x| gap, image-width fraction")
+    ap.add_argument("--tasks", default="color,relpos", help="comma list of color, relpos, count, pick")
+    ap.add_argument("--max_targets", type=int, default=10, help="boxes per row (count: max instances)")
+    ap.add_argument("--count_gap", type=float, default=0.5,
+                    help="count: no detection of the phrase may score in [this, unique_ratio) x the top one")
+    ap.add_argument("--eval_out", default=None, help="merge: also write an eval json of --eval_images images")
+    ap.add_argument("--eval_images", type=int, default=1000)
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--shards", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
