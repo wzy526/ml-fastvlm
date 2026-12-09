@@ -314,7 +314,7 @@ def _iou(a, b):
     return i / max(u, 1e-12)
 
 
-def centre_error(gts, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4):
+def centre_error(gts, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4, size_scale=1.0):
     """Localisation error vs the GT boxes of one question (one per target, xyxy fractions);
     distances in LR cells, to the nearest target. n: targets; side: the longest target side.
     Where-head top cell: in some box, overlapping some box, distance.
@@ -322,7 +322,8 @@ def centre_error(gts, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4):
     IoU of its regressed box with the nearest target; the union peaks (tau, k): count, share of
     targets found (a peak in the box or <= 1 cell from its centre), all found; the cn_union window
     (union of c x the peaks' boxes, native floor): share of target centres inside, all targets
-    fully inside, area (image fraction)."""
+    fully inside, area (image fraction). size_scale: the head regresses this x the object box
+    (where_head.py --size_scale); boxes here are object boxes, the window c x them."""
     cs = [((g[0] + g[2]) / 2, (g[1] + g[3]) / 2) for g in gts]
     inb = lambda x, y, g: g[0] <= x <= g[2] and g[1] <= y <= g[3]
     dists = lambda x, y: [math.hypot((x - gx) * gw, (y - gy) * gh) for gx, gy in cs]
@@ -338,7 +339,7 @@ def centre_error(gts, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4):
 
     def box(by, bx):
         o = bout[by, bx]
-        bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+        bw, bh = (math.exp(float(v)) / size_scale for v in o[1:3].clamp(-5, 6))
         return (bx + float(o[3])) / gw, (by + float(o[4])) / gh, bw / gw, bh / gh
 
     ty, tx = divmod(int(bout[..., 0].argmax()), gw)
@@ -568,7 +569,7 @@ def main():
     model.where_head.float().eval()
     for p in model.where_head.parameters():
         p.requires_grad_(False)
-    box_head = None
+    box_head, box_scale = None, 1.0
     if args.box_head_pt:
         bsd, bmeta = load_head(args.box_head_pt, backbone, kind="where", where_layer=args.where_layer)
         if int(bsd["out.3.weight"].shape[0]) != 5:
@@ -578,6 +579,7 @@ def main():
             heads=bmeta.get("heads", 6), max_hw=512, n_out=5)
         box_head.load_state_dict(bsd)
         box_head.float().to(dev).eval().requires_grad_(False)
+        box_scale = float(bmeta.get("size_scale", 1.0))
     processor = AutoProcessor.from_pretrained(args.model_path, min_pixels=factor ** 2, max_pixels=args.lr_tok * factor ** 2)
     hr_processor = AutoProcessor.from_pretrained(args.model_path, min_pixels=factor ** 2, max_pixels=100_000_000)
     tok = hr_processor.tokenizer
@@ -1026,7 +1028,7 @@ def main():
         if row_box is not None:
             gts = [row_box] if args.composite else (row.get("boxes") or [row_box])
             extra["cerr"] = centre_error(gts, logits, bout, gh_l, gw_l,
-                                         min(args.crop_tok * factor ** 2 / float(W * H), 1.0))
+                                         min(args.crop_tok * factor ** 2 / float(W * H), 1.0), size_scale=box_scale)
         if "ldat" in cfgs:
             extra.update(lr_map=cells.reshape(gh_l, gw_l, -1).permute(2, 0, 1)[None].float(),
                          head_p=torch.softmax(logits.float().flatten(), 0).reshape(logits.shape))

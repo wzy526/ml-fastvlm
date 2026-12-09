@@ -323,7 +323,7 @@ def centernet_targets(boxes, H, W, kappa, sigma_min):
         heat = torch.maximum(heat, torch.exp(-(xs - mx) ** 2 / (2 * sx ** 2) - (ys - my) ** 2 / (2 * sy ** 2)))
         cx, cy = min(int(mx), W - 1), min(int(my), H - 1)
         cells.append((cy, cx))
-        size.append((math.log(bw), math.log(bh)))
+        size.append((math.log(SIZE_SCALE * bw), math.log(SIZE_SCALE * bh)))
         off.append((mx - cx, my - cy))
     for cy, cx in cells:
         heat[cy, cx] = 1.0
@@ -387,6 +387,7 @@ WIN_PAD, WIN_MIN, WIN_K = 2.0, 20, 0.6        # the eval pipeline's window pad, 
 CROP_TOK = 400                                 # window tokens of the eval pipeline (crop_tok)
 NAT_PX = CROP_TOK * FACTOR * FACTOR            # native px that fill CROP_TOK at 1:1; crops never upsample
 SIZE_C = (1.5, 2.0, 3.0)
+SIZE_SCALE = 1.0                               # --size_scale: the size head regresses SIZE_SCALE x the box
 
 
 def place(cx, cy, w, h):
@@ -414,10 +415,11 @@ def native_floor(win, iw, ih):
 
 
 def regressed_box(out, cy, cx, H, W):
-    """CenterNet head: the box at cell (cy, cx), centre = cell + offset, size = exp(log size)."""
+    """CenterNet head: the object box at cell (cy, cx), centre = cell + offset,
+    size = exp(log size) / SIZE_SCALE."""
     o = out[cy, cx].detach().float()
     mx, my = (cx + float(o[3])) / W, (cy + float(o[4])) / H
-    bw, bh = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+    bw, bh = (math.exp(float(v)) / SIZE_SCALE for v in o[1:3].clamp(-5, 6))
     return mx - bw / W / 2, my - bh / H / 2, mx + bw / W / 2, my + bh / H / 2
 
 
@@ -808,6 +810,9 @@ def main():
     ap.add_argument("--sigma_min", type=float, default=0.5, help="centernet: sigma floor, cells")
     ap.add_argument("--size_w", type=float, default=0.1)
     ap.add_argument("--off_w", type=float, default=1.0)
+    ap.add_argument("--size_scale", type=float, default=1.0,
+                    help="centernet: regress this x the GT box (2: the head outputs the window directly; "
+                         "on L1(log size) only a constant shift of the target)")
     ap.add_argument("--txt_layer", type=int, default=15)
     ap.add_argument("--hd_cap", type=int, default=5017600)
     ap.add_argument("--attn", default="sdpa")
@@ -836,6 +841,8 @@ def main():
     ap.add_argument("--stagger", type=float, default=8.0,
                     help="seconds x local_rank to wait before the first forward (Triton compile)")
     args = ap.parse_args()
+    global SIZE_SCALE
+    SIZE_SCALE = args.size_scale
     wide = args.loss in ("centernet", "sm_centernet")
     if wide and args.head != "xattn":
         raise SystemExit(f"--loss {args.loss} needs --head xattn")
@@ -892,7 +899,8 @@ def main():
 
     if args.load:
         from ldat_eval.checkpoints import load_head
-        state, _ = load_head(args.load, frozen.backbone, kind="where", where_layer=frozen.lm_layer)
+        state, lmeta = load_head(args.load, frozen.backbone, kind="where", where_layer=frozen.lm_layer)
+        SIZE_SCALE = float(lmeta.get("size_scale", SIZE_SCALE))
         head.load_state_dict(state)
         say(f"[where] loaded head weights from {args.load}")
         if not args.train_json:                                # eval-only
@@ -999,7 +1007,8 @@ def main():
                         head_type=args.head, d=args.d, layers=args.xlayers, heads=args.xheads,
                         lr_tok=args.lr_tok, loss=args.loss,
                         n_out=5 if wide else 1,
-                        **(dict(kappa=args.kappa, sigma_min=args.sigma_min) if args.loss != "ce_focal" else {})))
+                        **(dict(kappa=args.kappa, sigma_min=args.sigma_min) if args.loss != "ce_focal" else {}),
+                        **(dict(size_scale=args.size_scale) if wide else {})))
             barrier()
 
 

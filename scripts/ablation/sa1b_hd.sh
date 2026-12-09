@@ -8,7 +8,7 @@
 #              (Grounding DINO + SA-1B masks), 8 shards; 1000 images split off as the eval json
 # 2. head      where_sm_centernet.sh's recipe (same loss / steps / lr), its three jsons + this one
 #              (<= 20000 rows, as many as VisCoT)
-#              -> $A/heads/where_lm8_smcn_hd.pt
+#              -> $A/heads/where_lm8_smcn_hd.pt; its size output is 2 x the box, i.e. the window
 # 3. centre    old and new CenterNet head on 90% of the eval json's rows, per target, by target count
 # 4. downstream cn_union25 with the new head (V*, HR-Bench 4K / 8K), next to comp_qlas / cn_union25
 #   SMOKE=1 bash scripts/ablation/sa1b_hd.sh    100 images, one training step, /tmp only
@@ -22,6 +22,9 @@ DATA=("$OSS_DATA/extra_0916/viscot_bbox.train.json" "$OSS_DATA/extra_1018/refcoc
       "$OSS_DATA/extra_1018/coco_small_bbox.json")
 need "$CAP" "$WC" "${DATA[@]}" "$HOME/sft_data/train_split" "$HOME/data/vstar_bench"
 SM=(--loss sm_centernet --kappa 0.1667 --sigma_min 0.5 --size_w 0.1 --off_w 1 --lr 3e-4 --accum 4)
+# The new head regresses 2 x the box, so its output is the window (BOX_C=1 downstream); on the
+# L1 of log size this is only a constant shift of the target.
+SIZE=(--size_scale 2)
 TASKS_HD=color,relpos,count,pick
 # Grounding DINO from the local cache when it is there, else one download through the mirror.
 GD_OFFLINE=1
@@ -40,7 +43,7 @@ if [[ "${SMOKE:-0}" == 1 ]]; then
     say "smoke: CenterNet one step on it"
     torchrun --nproc_per_node 8 --master_port "$PORT" scripts/where_head.py --model_path "$M2" \
         --train_json "${DATA[@]}" "$S/qa.json" --max_per_json 16 --head xattn --d 384 --eval_query question \
-        --feat lm:8 "${SM[@]}" --heldout 2 --vstar_n 2 --steps 1 --eval_every 1 --save "$S/h.pt" \
+        --feat lm:8 "${SM[@]}" "${SIZE[@]}" --heldout 2 --vstar_n 2 --steps 1 --eval_every 1 --save "$S/h.pt" \
         > "$L/smoke_hd_where.log" 2>&1
     PORT=$((PORT + 10))
     [ -s "$S/h.pt" ] || { say "smoke CenterNet FAILED, see $L/smoke_hd_where.log"; exit 1; }
@@ -82,7 +85,7 @@ if [ ! -f "$WH" ]; then
     say "train the softmax CenterNet with sa1b_hd"
     torchrun --nproc_per_node 8 --master_port "$PORT" scripts/where_head.py --model_path "$M2" \
         --train_json "${DATA[@]}" "$QH" --max_per_json 20000 40000 60000 20000 --head xattn --d 384 \
-        --eval_query question --feat lm:8 "${SM[@]}" --steps 2100 --eval_every 700 --save "$WH" \
+        --eval_query question --feat lm:8 "${SM[@]}" "${SIZE[@]}" --steps 2100 --eval_every 700 --save "$WH" \
         > "$L/where_smcn_hd.log" 2>&1
     PORT=$((PORT + 10))
     [ -f "$WH" ] || { say "CenterNet FAILED, see $L/where_smcn_hd.log"; exit 1; }
@@ -108,7 +111,7 @@ done
 # 4. downstream: cn_union25 with the new head
 python scripts/ablation/vstar_from_local.py
 row=cn_hd_union25
-ev "$row" TASKS="vstar_bench hrbench4k hrbench8k" BOX_PT="$WH" BOX_C=2 NAT_FLOOR=1 BOX_DENSITY=1 \
+ev "$row" TASKS="vstar_bench hrbench4k hrbench8k" BOX_PT="$WH" BOX_C=1 NAT_FLOOR=1 BOX_DENSITY=1 \
     BOX_UNION_K=4 BOX_UNION_TAU=0.25
 python - "$A" comp_qlas cn_union25 "$row" <<'PY' | while IFS= read -r line; do say "$line"; done
 import glob, json, sys
