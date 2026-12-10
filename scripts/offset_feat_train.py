@@ -359,7 +359,40 @@ def centre_error(gts, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4, size_
              c_cover=float(all(win[0] <= g[0] and win[1] <= g[1] and win[2] >= g[2] and win[3] >= g[3]
                                for g in gts)),
              c_area=(win[2] - win[0]) * (win[3] - win[1]))
+    # recall after NMS, every peak its own box (c x its object box, no union): per (k, tau), the
+    # share of targets fully inside some box and whether all are, without / with the native floor
+    sm = torch.softmax(bout[..., 0].reshape(-1), 0).reshape(gh, gw)
+    pk = nms_peaks(bout[..., 0], max(k for k, _ in RECALL_SETS), 2, 0.0)
+    pv = [float(sm[r, q]) for r, q in pk]
+    bx = [box(r, q) for r, q in pk]
+    inside = lambda w, g: w[0] <= g[0] and w[1] <= g[1] and w[2] >= g[2] and w[3] >= g[3]
+    for kk, tt in RECALL_SETS:
+        sel = [b for b, v in zip(bx, pv) if v >= tt * pv[0]][:kk]
+        ws = [_place(px, py, c * pw, c * ph) for px, py, pw, ph in sel]
+        for fl, wl in (("", ws), ("f", [_floor(w, floor_a) for w in ws])):
+            cov = [any(inside(w, g) for w in wl) for g in gts]
+            e[f"r{fl}_{kk}_{tt:g}"], e[f"a{fl}_{kk}_{tt:g}"] = float(np.mean(cov)), float(all(cov))
+        e[f"n_{kk}_{tt:g}"] = float(len(sel))
+        e[f"area_{kk}_{tt:g}"] = float(sum((w[2] - w[0]) * (w[3] - w[1]) for w in ws))
     return e
+
+
+RECALL_SETS = ((1, 0.0), (2, 0.0), (4, 0.0), (8, 0.0), (16, 0.0), (4, 0.25), (8, 0.1), (16, 0.05))
+
+
+def recall_lines(errs):
+    """centre_error's per-box recall after NMS, all questions and 3+ targets."""
+    out = []
+    for name, g in (("all", errs), ("3+ targets", [e for e in errs if e["n"] >= 3])):
+        if not g or "n_1_0" not in g[0]:
+            continue
+        m = lambda key: np.mean([e[key] for e in g])
+        for kk, tt in RECALL_SETS:
+            s = f"{kk}_{tt:g}"
+            out.append(f"{name} n={len(g)} k {kk} tau {tt:g}: boxes {m('n_' + s):.2f} (area sum {m('area_' + s):.3f}); "
+                       f"2x box: target recall {m('r_' + s):.3f}, all {m('a_' + s):.3f}; "
+                       f"+640 floor: target recall {m('rf_' + s):.3f}, all {m('af_' + s):.3f}")
+    return out
 
 
 def centre_error_lines(errs):
@@ -1284,6 +1317,8 @@ def main():
                 f"mean {d.mean():.2f}")
             for line in centre_error_lines(cerrs):
                 say(f"[oft] centre error {line}")
+            for line in recall_lines(cerrs):
+                say(f"[oft] recall {line}")
         n = max(float(acc[0]), 1.0)
         say("[oft] inbox per cfg: " + "  ".join(f"{c} {float(ibs[i]) / n:.3f}" for i, c in enumerate(cfgs)))
         if len(qtypes) > 1:
