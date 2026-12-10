@@ -418,6 +418,28 @@ def fcos_loss(out, boxes, kappa, sigma_min, size_w, off_w, radius):
     return ce + size_w * size + off_w * off, ce, size, off
 
 
+def peakwin_loss(out, boxes, kappa, sigma_min, size_w, off_w, q):
+    """sm_centernet's heatmap; the box channels learn the window itself, read where it is read at
+    inference: at the head's own top cell (detached), the smallest window centred on that cell
+    that holds every target box. Its log (w, h) by the q-quantile (pinball) loss, so the window
+    holds the targets ~q of the time per side and the margin for the peak's error is learned;
+    the offset is held at the cell centre (0.5), the window's centre."""
+    H, W, _ = out.shape
+    t = gauss_target(boxes, H, W, kappa, sigma_min).to(out.device).reshape(-1)
+    ce = -(torch.log_softmax(out[..., 0].float().reshape(-1), -1) * t).sum()
+    cy, cx = divmod(int(out[..., 0].detach().reshape(-1).argmax()), W)
+    pcx, pcy = cx + 0.5, cy + 0.5
+    x0, y0 = min(b[0] for b in boxes) * W, min(b[1] for b in boxes) * H
+    x1, y1 = max(b[2] for b in boxes) * W, max(b[3] for b in boxes) * H
+    tw = max(2 * max(pcx - x0, x1 - pcx), 1e-2)
+    th = max(2 * max(pcy - y0, y1 - pcy), 1e-2)
+    o = out[cy, cx].float()
+    r = torch.tensor([math.log(SIZE_SCALE * tw), math.log(SIZE_SCALE * th)], device=out.device) - o[1:3]
+    size = torch.maximum(q * r, (q - 1) * r).sum()
+    off = (o[3:5] - 0.5).abs().sum()
+    return ce + size_w * size + off_w * off, ce, size, off
+
+
 WIN_PAD, WIN_MIN, WIN_K = 2.0, 20, 0.6        # the eval pipeline's window pad, min HD cells, dat_k
 CROP_TOK = 400                                 # window tokens of the eval pipeline (crop_tok)
 NAT_PX = CROP_TOK * FACTOR * FACTOR            # native px that fill CROP_TOK at 1:1; crops never upsample
@@ -833,7 +855,8 @@ def main():
                          "track the GT-box density instead of being set by the focal term")
     ap.add_argument("--focal_w", type=float, default=0.5,
                     help="weight of the focal BCE (x100 inside head_loss); 0 = soft CE only")
-    ap.add_argument("--loss", choices=["ce_focal", "gauss", "centernet", "sm_centernet", "fcos"], default="ce_focal",
+    ap.add_argument("--loss", choices=["ce_focal", "gauss", "centernet", "sm_centernet", "fcos", "peakwin"],
+                    default="ce_focal",
                     help="ce_focal: softmax CE (+ focal BCE, --ce_weight / --focal_w) on the GT-box cells, "
                          "one output per cell. gauss: softmax CE on a size-adaptive Gaussian at each box "
                          "centre (--kappa, --sigma_min), one output per cell. centernet: 5 outputs per cell "
@@ -841,7 +864,11 @@ def main():
                          "+ --size_w x L1(log size) + --off_w x L1(offset) at the box centre cells. "
                          "sm_centernet: the same 5 outputs, but the heatmap is trained with the gauss soft "
                          "CE instead of the focal (--head xattn for both). fcos: sm_centernet with the box "
-                         "regressed at every cell within --reg_radius of a box centre (offset to the centre)")
+                         "regressed at every cell within --reg_radius of a box centre (offset to the centre). "
+                         "peakwin: sm_centernet's heatmap; the box channels at the head's own top cell learn "
+                         "the window centred there that holds all targets (--win_q quantile)")
+    ap.add_argument("--win_q", type=float, default=0.9,
+                    help="peakwin: quantile of the window size (share of rows whose window holds the targets, per side)")
     ap.add_argument("--reg_radius", type=int, default=2,
                     help="fcos: cells this far (Chebyshev) from a box's centre cell regress its box")
     ap.add_argument("--kappa", type=float, default=1 / 6, help="centernet: Gaussian sigma = kappa x box side")
@@ -881,7 +908,7 @@ def main():
     args = ap.parse_args()
     global SIZE_SCALE
     SIZE_SCALE = args.size_scale
-    wide = args.loss in ("centernet", "sm_centernet", "fcos")
+    wide = args.loss in ("centernet", "sm_centernet", "fcos", "peakwin")
     if wide and args.head != "xattn":
         raise SystemExit(f"--loss {args.loss} needs --head xattn")
     random.seed(args.seed)
@@ -938,7 +965,8 @@ def main():
     if args.load:
         from ldat_eval.checkpoints import load_head
         state, lmeta = load_head(args.load, frozen.backbone, kind="where", where_layer=frozen.lm_layer)
-        SIZE_SCALE = float(lmeta.get("size_scale", SIZE_SCALE))
+        if not args.train_json:                                # eval-only: decode as the head was trained
+            SIZE_SCALE = float(lmeta.get("size_scale", SIZE_SCALE))
         head.load_state_dict(state)
         say(f"[where] loaded head weights from {args.load}")
         if not args.train_json:                                # eval-only
@@ -1003,8 +1031,11 @@ def main():
                 run_parts += torch.tensor([float(v) for v in parts])
                 run_mass += softmax_mass(logits, mask)
                 run_n += 1
-            elif args.loss in ("sm_centernet", "fcos"):
-                if args.loss == "fcos":
+            elif args.loss in ("sm_centernet", "fcos", "peakwin"):
+                if args.loss == "peakwin":
+                    loss, *parts = peakwin_loss(out, r["boxes"], args.kappa, args.sigma_min,
+                                                args.size_w, args.off_w, args.win_q)
+                elif args.loss == "fcos":
                     loss, *parts = fcos_loss(out, r["boxes"], args.kappa, args.sigma_min,
                                              args.size_w, args.off_w, args.reg_radius)
                 else:
@@ -1051,7 +1082,8 @@ def main():
                         n_out=5 if wide else 1,
                         **(dict(kappa=args.kappa, sigma_min=args.sigma_min) if args.loss != "ce_focal" else {}),
                         **(dict(size_scale=args.size_scale) if wide else {}),
-                        **(dict(reg_radius=args.reg_radius) if args.loss == "fcos" else {})))
+                        **(dict(reg_radius=args.reg_radius) if args.loss == "fcos" else {}),
+                        **(dict(win_q=args.win_q) if args.loss == "peakwin" else {})))
             barrier()
 
 

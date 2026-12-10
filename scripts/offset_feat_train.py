@@ -436,7 +436,7 @@ RECALL_SETS = ((1, 0.0), (2, 0.0), (4, 0.0), (8, 0.0), (16, 0.0), (4, 0.25), (8,
 # Is a miss a small predicted box or an off centre? Same NMS peaks, no score threshold.
 # c x the object box (c = 2 is the window the head was trained to emit). Two oracles swap in
 # the GT size or the GT centre; the GT-centre one is one box per target, read at that cell.
-MARG_C = (2.0, 3.0, 4.0, 6.0)
+MARG_C = (1.0, 2.0, 3.0, 4.0, 6.0)
 MARG_K = (1, 4, 8, 16)
 
 
