@@ -374,10 +374,70 @@ def centre_error(gts, logits, bout, gh, gw, floor_a, c=2.0, tau=0.25, k=4, size_
             e[f"r{fl}_{kk}_{tt:g}"], e[f"a{fl}_{kk}_{tt:g}"] = float(np.mean(cov)), float(all(cov))
         e[f"n_{kk}_{tt:g}"] = float(len(sel))
         e[f"area_{kk}_{tt:g}"] = float(sum((w[2] - w[0]) * (w[3] - w[1]) for w in ws))
+
+    def nearest(px, py):
+        return int(np.argmin([(px - gx) ** 2 * gw * gw + (py - gy) ** 2 * gh * gh for gx, gy in cs]))
+
+    def cell_of(x, y):
+        # the cell centernet_targets supervises: int(centre x grid), clamped
+        return min(gh - 1, max(0, int(y * gh))), min(gw - 1, max(0, int(x * gw)))
+
+    def wh(g):
+        return max(g[2] - g[0], 1e-6), max(g[3] - g[1], 1e-6)
+
+    px, py, pw, ph = bx[0]
+    gw_, gh_ = wh(gts[nearest(px, py)])
+    e["sz_top"] = math.sqrt((pw * ph) / (gw_ * gh_))
+    e["sz_top_w"], e["sz_top_h"] = pw / gw_, ph / gh_
+    cell_s, cell_w, cell_h, cell_box = [], [], [], []
+    for g in gts:
+        cy, cx = cell_of((g[0] + g[2]) / 2, (g[1] + g[3]) / 2)
+        _, _, sw, sh = box(cy, cx)
+        gw_, gh_ = wh(g)
+        cell_s.append(math.sqrt((sw * sh) / (gw_ * gh_)))
+        cell_w.append(sw / gw_)
+        cell_h.append(sh / gh_)
+        cell_box.append((sw, sh))
+    e["sz_cell"], e["sz_cell_w"], e["sz_cell_h"] = cell_s, cell_w, cell_h
+    area_of = lambda w: (w[2] - w[0]) * (w[3] - w[1])
+    for kk in MARG_K:
+        sel = bx[:kk]
+        for c in MARG_C:
+            tag = f"{c:g}_{kk}"
+            ws = [_place(qx, qy, c * qw, c * qh) for qx, qy, qw, qh in sel]
+            cov = [any(inside(w, g) for w in ws) for g in gts]
+            e[f"mp_{tag}"], e[f"ma_{tag}"] = float(np.mean(cov)), float(all(cov))
+            e[f"mr_{tag}"] = float(sum(map(area_of, ws)))
+            wf = [_floor(w, floor_a) for w in ws]
+            cov = [any(inside(w, g) for w in wf) for g in gts]
+            e[f"mf_{tag}"], e[f"mfa_{tag}"] = float(np.mean(cov)), float(all(cov))
+            gs = []
+            for qx, qy, _, _ in sel:
+                gw_, gh_ = wh(gts[nearest(qx, qy)])
+                gs.append(_place(qx, qy, c * gw_, c * gh_))
+            cov = [any(inside(w, g) for w in gs) for g in gts]
+            e[f"ms_{tag}"], e[f"msa_{tag}"] = float(np.mean(cov)), float(all(cov))
+            e[f"msr_{tag}"] = float(sum(map(area_of, gs)))
+    for c in MARG_C:
+        own, ws = [], []
+        for g, (sw, sh) in zip(gts, cell_box):
+            w = _place((g[0] + g[2]) / 2, (g[1] + g[3]) / 2, c * sw, c * sh)
+            ws.append(w)
+            own.append(inside(w, g))
+        cov = [any(inside(w, g) for w in ws) for g in gts]
+        e[f"mco_{c:g}"], e[f"mc_{c:g}"] = float(np.mean(own)), float(np.mean(cov))
+        e[f"mca_{c:g}"] = float(all(cov))
+        e[f"mcr_{c:g}"] = float(sum(map(area_of, ws)))
+        e[f"mcs_{c:g}"] = float(np.mean([c * rw >= 1 and c * rh >= 1 for rw, rh in zip(cell_w, cell_h)]))
     return e
 
 
 RECALL_SETS = ((1, 0.0), (2, 0.0), (4, 0.0), (8, 0.0), (16, 0.0), (4, 0.25), (8, 0.1), (16, 0.05))
+# Is a miss a small predicted box or an off centre? Same NMS peaks, no score threshold.
+# c x the object box (c = 2 is the window the head was trained to emit). Two oracles swap in
+# the GT size or the GT centre; the GT-centre one is one box per target, read at that cell.
+MARG_C = (2.0, 3.0, 4.0, 6.0)
+MARG_K = (1, 4, 8, 16)
 
 
 def recall_lines(errs):
@@ -392,6 +452,52 @@ def recall_lines(errs):
             out.append(f"{name} n={len(g)} k {kk} tau {tt:g}: boxes {m('n_' + s):.2f} (area sum {m('area_' + s):.3f}); "
                        f"2x box: target recall {m('r_' + s):.3f}, all {m('a_' + s):.3f}; "
                        f"+640 floor: target recall {m('rf_' + s):.3f}, all {m('af_' + s):.3f}")
+    return out
+
+
+def _flat(errs, key):
+    out = []
+    for e in errs:
+        v = e[key]
+        out.extend(v if isinstance(v, list) else [v])
+    return out
+
+
+def margin_lines(errs):
+    """Predicted size vs GT, and recall when the centre or the size is replaced by GT.
+    c is the window over the object box; floor is the 640-px native floor."""
+    if not errs or "sz_top" not in errs[0]:
+        return []
+    out = []
+    for name, g in (("all", errs), ("3+ targets", [e for e in errs if e["n"] >= 3])):
+        if not g:
+            continue
+        def spread(key):
+            v = np.array(_flat(g, key), dtype=float)
+            return (float(np.median(v)), float(np.percentile(v, 25)), float(np.percentile(v, 75)),
+                    float(np.mean(v < 1)))
+        med, p25, p75, lt = spread("sz_top")
+        wm, _, _, _ = spread("sz_top_w")
+        hm, _, _, _ = spread("sz_top_h")
+        cm, c25, c75, clt = spread("sz_cell")
+        cwm, _, _, _ = spread("sz_cell_w")
+        chm, _, _, _ = spread("sz_cell_h")
+        out.append(f"{name} n={len(g)} size ratio pred/gt: top peak vs nearest target side med {med:.2f} "
+                   f"(p25 {p25:.2f} p75 {p75:.2f}, w {wm:.2f} h {hm:.2f}, pred<gt {lt:.2f}); "
+                   f"at the gt-centre cell side med {cm:.2f} (p25 {c25:.2f} p75 {c75:.2f}, "
+                   f"w {cwm:.2f} h {chm:.2f}, pred<gt {clt:.2f})")
+        m = lambda key: float(np.mean([e[key] for e in g]))
+        for kk in MARG_K:
+            bits = [f"c{c:g} rec {m(f'mp_{c:g}_{kk}'):.3f} (floor {m(f'mf_{c:g}_{kk}'):.3f}) "
+                    f"all {m(f'ma_{c:g}_{kk}'):.3f} (floor {m(f'mfa_{c:g}_{kk}'):.3f}) area {m(f'mr_{c:g}_{kk}'):.3f}"
+                    for c in MARG_C]
+            out.append(f"{name} n={len(g)} k {kk} pred centre, pred size: " + "; ".join(bits))
+            bits = [f"c{c:g} rec {m(f'ms_{c:g}_{kk}'):.3f} all {m(f'msa_{c:g}_{kk}'):.3f} area {m(f'msr_{c:g}_{kk}'):.3f}"
+                    for c in MARG_C]
+            out.append(f"{name} n={len(g)} k {kk} pred centre, gt size: " + "; ".join(bits))
+        bits = [f"c{c:g} own {m(f'mco_{c:g}'):.3f} rec {m(f'mc_{c:g}'):.3f} all {m(f'mca_{c:g}'):.3f} "
+                f"size-enough {m(f'mcs_{c:g}'):.3f} area {m(f'mcr_{c:g}'):.3f}" for c in MARG_C]
+        out.append(f"{name} n={len(g)} gt centre, pred size (one box per target): " + "; ".join(bits))
     return out
 
 
@@ -428,6 +534,8 @@ def main():
     ap.add_argument("--box_head_pt", default="",
                     help="5-output CenterNet where-head: held-out eval also prints its centre / box / window "
                          "error vs GT (diagnostic only, windows still come from --where_head_pt)")
+    ap.add_argument("--cerr_only", action="store_true",
+                    help="held-out eval prints centre / recall / margin only: skip the window ViT and the answer loss")
     ap.add_argument("--train_json", default=None)
     ap.add_argument("--held_from_train", type=int, default=3000)
     ap.add_argument("--image_root", default="~/sft_data/train_split")
@@ -912,6 +1020,12 @@ def main():
         bout = None
         if box_head is not None and row_box is not None:
             bout = box_head(cells.reshape(gh_l, gw_l, -1).float(), hs[int(torch.nonzero(is_img)[-1]) + 1:].float())
+        if args.cerr_only:
+            if row_box is None:
+                return None
+            gts = [row_box] if args.composite else (row.get("boxes") or [row_box])
+            return {"cerr": centre_error(gts, logits, bout, gh_l, gw_l,
+                                         min(args.crop_tok * factor ** 2 / float(W * H), 1.0), size_scale=box_scale)}
         hd_w, hd_h = dat_mod._where_hd_size(image, thw, 3, 5017600, patch_size=ps, merge_size=ms)
         full = None
         if need_hr and args.hr_source == "full":
@@ -1284,6 +1398,8 @@ def main():
                 continue
             if "cerr" in pr:
                 cerrs.append(pr["cerr"])
+            if args.cerr_only:
+                continue
             L, IB, mo = {}, {}, 0.0
             with torch.no_grad():
                 for c in cfgs:
@@ -1319,6 +1435,10 @@ def main():
                 say(f"[oft] centre error {line}")
             for line in recall_lines(cerrs):
                 say(f"[oft] recall {line}")
+            for line in margin_lines(cerrs):
+                say(f"[oft] margin {line}")
+        if args.cerr_only:
+            return 0.0
         n = max(float(acc[0]), 1.0)
         say("[oft] inbox per cfg: " + "  ".join(f"{c} {float(ibs[i]) / n:.3f}" for i, c in enumerate(cfgs)))
         if len(qtypes) > 1:
