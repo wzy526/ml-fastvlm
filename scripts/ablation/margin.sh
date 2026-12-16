@@ -21,7 +21,7 @@ log=$L/margin_$HEAD.log
 [[ "${SMOKE:-0}" == 1 ]] && { held=16; log=$L/smoke_margin_$HEAD.log; }
 if ! grep -q "\[oft\] margin all" "$log" 2>/dev/null; then
     say "margin: $HEAD ($held rows)"
-    torchrun --nproc_per_node "${NPROC:-8}" --master_port "$PORT" scripts/offset_feat_train.py \
+    torchrun --nproc_per_node "$EVAL_NPROC" --master_port "$PORT" scripts/offset_feat_train.py \
         --model_path "$M2" --where_head_pt "$W2" --box_head_pt "$WH" --n_win 1 \
         --crop_tok 400 --pe global --dat_alpha 0.8 --dat_ratio 0 --train_json "$QE" \
         --image_root "$HOME/sft_data/train_split" --max_train 1 --held_from_train "$held" \
