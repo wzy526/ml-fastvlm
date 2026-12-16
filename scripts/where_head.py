@@ -440,6 +440,31 @@ def peakwin_loss(out, boxes, kappa, sigma_min, size_w, off_w, q):
     return ce + size_w * size + off_w * off, ce, size, off
 
 
+def peakltrb_loss(out, boxes, kappa, sigma_min, size_w, off_w, q):
+    """peakwin, but the window need not be centred on the peak. At the head's own top cell
+    (detached), each side is the distance in cells from that cell's centre to the edge of the
+    smallest window holding every target, trained with the q-quantile (pinball) loss. Stored in
+    the usual decoding, so inference is unchanged: centre = cell + offset, size = exp(log size),
+    giving left = w/2 + 0.5 - off_x and right = w/2 - 0.5 + off_x (top / bottom alike).
+    off_w is unused; the offset is part of the window."""
+    del off_w
+    H, W, _ = out.shape
+    t = gauss_target(boxes, H, W, kappa, sigma_min).to(out.device).reshape(-1)
+    ce = -(torch.log_softmax(out[..., 0].float().reshape(-1), -1) * t).sum()
+    cy, cx = divmod(int(out[..., 0].detach().reshape(-1).argmax()), W)
+    pcx, pcy = cx + 0.5, cy + 0.5
+    x0, y0 = min(b[0] for b in boxes) * W, min(b[1] for b in boxes) * H
+    x1, y1 = max(b[2] for b in boxes) * W, max(b[3] for b in boxes) * H
+    o = out[cy, cx].float()
+    w, h = (torch.exp(v.clamp(-5, 6)) / SIZE_SCALE for v in o[1:3])
+    pred = torch.stack([w / 2 + 0.5 - o[3], h / 2 + 0.5 - o[4],
+                        w / 2 - 0.5 + o[3], h / 2 - 0.5 + o[4]])
+    tgt = torch.tensor([pcx - x0, pcy - y0, x1 - pcx, y1 - pcy], device=out.device)
+    r = tgt - pred
+    sides = torch.maximum(q * r, (q - 1) * r).sum()
+    return ce + size_w * sides, ce, sides, sides.new_zeros(())
+
+
 WIN_PAD, WIN_MIN, WIN_K = 2.0, 20, 0.6        # the eval pipeline's window pad, min HD cells, dat_k
 CROP_TOK = 400                                 # window tokens of the eval pipeline (crop_tok)
 NAT_PX = CROP_TOK * FACTOR * FACTOR            # native px that fill CROP_TOK at 1:1; crops never upsample
@@ -855,7 +880,7 @@ def main():
                          "track the GT-box density instead of being set by the focal term")
     ap.add_argument("--focal_w", type=float, default=0.5,
                     help="weight of the focal BCE (x100 inside head_loss); 0 = soft CE only")
-    ap.add_argument("--loss", choices=["ce_focal", "gauss", "centernet", "sm_centernet", "fcos", "peakwin"],
+    ap.add_argument("--loss", choices=["ce_focal", "gauss", "centernet", "sm_centernet", "fcos", "peakwin", "peakltrb"],
                     default="ce_focal",
                     help="ce_focal: softmax CE (+ focal BCE, --ce_weight / --focal_w) on the GT-box cells, "
                          "one output per cell. gauss: softmax CE on a size-adaptive Gaussian at each box "
@@ -866,7 +891,9 @@ def main():
                          "CE instead of the focal (--head xattn for both). fcos: sm_centernet with the box "
                          "regressed at every cell within --reg_radius of a box centre (offset to the centre). "
                          "peakwin: sm_centernet's heatmap; the box channels at the head's own top cell learn "
-                         "the window centred there that holds all targets (--win_q quantile)")
+                         "the window centred there that holds all targets (--win_q quantile). "
+                         "peakltrb: the same, but each side's distance from the top cell, so the window "
+                         "may sit off the peak")
     ap.add_argument("--win_q", type=float, default=0.9,
                     help="peakwin: quantile of the window size (share of rows whose window holds the targets, per side)")
     ap.add_argument("--reg_radius", type=int, default=2,
@@ -908,7 +935,7 @@ def main():
     args = ap.parse_args()
     global SIZE_SCALE
     SIZE_SCALE = args.size_scale
-    wide = args.loss in ("centernet", "sm_centernet", "fcos", "peakwin")
+    wide = args.loss in ("centernet", "sm_centernet", "fcos", "peakwin", "peakltrb")
     if wide and args.head != "xattn":
         raise SystemExit(f"--loss {args.loss} needs --head xattn")
     random.seed(args.seed)
@@ -1031,8 +1058,11 @@ def main():
                 run_parts += torch.tensor([float(v) for v in parts])
                 run_mass += softmax_mass(logits, mask)
                 run_n += 1
-            elif args.loss in ("sm_centernet", "fcos", "peakwin"):
-                if args.loss == "peakwin":
+            elif args.loss in ("sm_centernet", "fcos", "peakwin", "peakltrb"):
+                if args.loss == "peakltrb":
+                    loss, *parts = peakltrb_loss(out, r["boxes"], args.kappa, args.sigma_min,
+                                                 args.size_w, args.off_w, args.win_q)
+                elif args.loss == "peakwin":
                     loss, *parts = peakwin_loss(out, r["boxes"], args.kappa, args.sigma_min,
                                                 args.size_w, args.off_w, args.win_q)
                 elif args.loss == "fcos":
@@ -1083,7 +1113,7 @@ def main():
                         **(dict(kappa=args.kappa, sigma_min=args.sigma_min) if args.loss != "ce_focal" else {}),
                         **(dict(size_scale=args.size_scale) if wide else {}),
                         **(dict(reg_radius=args.reg_radius) if args.loss == "fcos" else {}),
-                        **(dict(win_q=args.win_q) if args.loss == "peakwin" else {})))
+                        **(dict(win_q=args.win_q) if args.loss in ("peakwin", "peakltrb") else {})))
             barrier()
 
 
