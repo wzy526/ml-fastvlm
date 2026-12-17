@@ -54,10 +54,13 @@ need() {
         [ -e "$p" ] || { say "missing $p"; exit 1; }
     done
 }
-need "$M2" "$W2"
-# Localization probes never load the density head or invoke lmms-eval.
-if [[ "$NAME" != intrinsic ]]; then
-    need "$H2" "$LMMS_EVAL_DIR"
+need "$M2"
+# The resolution oracle uses the backbone alone. Neither probe invokes lmms-eval.
+if [[ "$NAME" != resolution ]]; then
+    need "$W2"
+    if [[ "$NAME" != intrinsic ]]; then
+        need "$H2" "$LMMS_EVAL_DIR"
+    fi
 fi
 
 # SKIP_LOCK=1: a parent script already holds $L/lock and is calling this one.
