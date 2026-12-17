@@ -43,9 +43,8 @@ def render(image, window, side):
     # Restrict the bicubic filter support to pixels intersecting the window.
     l, t, r, b = math.floor(edges[0]), math.floor(edges[1]), math.ceil(edges[2]), math.ceil(edges[3])
     patch = image.crop((l, t, r, b))
-    return patch.resize(
-        (side, side), Image.BICUBIC, box=(edges[0] - l, edges[1] - t, edges[2] - l, edges[3] - t)
-    )
+    size = side if isinstance(side, tuple) else (side, side)
+    return patch.resize(size, Image.BICUBIC, box=(edges[0] - l, edges[1] - t, edges[2] - l, edges[3] - t))
 
 
 def make_views(lr, original, target, wrong, side):

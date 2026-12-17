@@ -1,4 +1,4 @@
-"""Experiments 2–4. Does reading original pixels help at fixed geometry and cost?
+"""Experiments 2–5. Does reading original pixels help at fixed geometry and cost?
 
 One unpadded prefill per condition. All two-image inputs share a single prompt,
 native M-RoPE grid and LR embedding. Only the second visual token block changes.
@@ -7,9 +7,10 @@ The second view is stretched to 20 x 20 tokens, including the full-frame control
 HR means pixels from the original file, which may itself be low-resolution.
 The single-image reference has no hint or repeated question. Its comparison
 with a two-image prompt includes the effect of extra tokens and instructions.
-Boxes choose the oracle view offline. No coordinates enter the prompt.
+Boxes choose the oracle view offline. Only E5's explicit position arms show predicted coordinates.
 --locators adds E3 predicted crops and a source-resolution sweep in place of E2 controls.
 --factorial replaces the sweep with E4 paired centre and extent interventions.
+--lr-sweep runs E5, including independent multi-crop and first-token benchmarks.
 """
 
 import argparse
@@ -201,10 +202,12 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--mode", choices=SAMPLES, required=True)
     parser.add_argument("--locators", nargs=2, metavar=("WHERE", "CENTERNET"))
-    parser.add_argument("--factorial", action="store_true")
+    controls = parser.add_mutually_exclusive_group()
+    controls.add_argument("--factorial", action="store_true")
+    controls.add_argument("--lr-sweep", action="store_true")
     args = parser.parse_args()
-    if args.factorial and not args.locators:
-        parser.error("--factorial requires --locators")
+    if (args.factorial or args.lr_sweep) and not args.locators:
+        parser.error("E4 and E5 require --locators")
     rank, world, local = (
         int(os.environ.get(key, default))
         for key, default in (("RANK", 0), ("WORLD_SIZE", 1), ("LOCAL_RANK", 0))
@@ -215,7 +218,12 @@ def main():
     backbone = load_backbone(str(args.model), "qwen3_5", device=f"cuda:{local}")
     backbone.model.requires_grad_(False)
     area = backbone.factor**2
-    processor = AutoProcessor.from_pretrained(str(args.model), min_pixels=area, max_pixels=LR_BUDGET * area)
+    cap = LR_BUDGET
+    if args.lr_sweep:
+        from scripts import resolution5
+
+        cap = max(resolution5.BUDGETS) + GRID**2
+    processor = AutoProcessor.from_pretrained(str(args.model), min_pixels=area, max_pixels=cap * area)
     locators = None
     if args.locators:
         from scripts.resolution_locators import Locators
@@ -234,14 +242,23 @@ def main():
     }
     if locators is not None:
         report["locators"] = args.locators
+    if args.lr_sweep:
+        report.update(lr_budget=list(resolution5.BUDGETS), protocol=resolution5.protocol(args.mode),
+                      gpu=torch.cuda.get_device_name(local))
+        print(f"E5 {report['protocol']}", flush=True)
     for split in SPLITS:
         data = held_rows(getattr(args, split), str(args.image_root), split, SAMPLES[args.mode])
         records = []
         for i in range(rank, len(data), world):
             try:
-                result = evaluate(
-                    backbone, processor, data[i], split, locators=locators, factorial=args.factorial
-                )
+                if args.lr_sweep:
+                    result = resolution5.evaluate(
+                        backbone, processor, locators, data[i], split, args.mode, i, warmup=not records
+                    )
+                else:
+                    result = evaluate(
+                        backbone, processor, data[i], split, locators=locators, factorial=args.factorial
+                    )
                 records.append(dict(index=i, **result))
             except Exception as exc:
                 raise RuntimeError(f"{split} index={i}, rank={rank}: {exc}") from exc

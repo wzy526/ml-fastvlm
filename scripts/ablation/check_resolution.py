@@ -77,7 +77,7 @@ def validate_scores(row, split, factor, required):
             require("correct" not in values, f"{prefix}: VisCoT does not have letter accuracy")
 
 
-def validate(root, *, row_check=validate_row, predicted=False):
+def validate(root, *, row_check=validate_row, predicted=False, protocol_check=None, lr_budget=LR_BUDGET):
     mode = (root / "mode").read_text().strip()
     world = int((root / "world").read_text())
     require(mode in SAMPLES and world > 0, "Invalid run mode or world size")
@@ -94,7 +94,7 @@ def validate(root, *, row_check=validate_row, predicted=False):
             f"Unexpected run metadata in rank {rank}",
         )
         require(
-            (data["lr_budget"], data["grid"], data["seed"]) == (LR_BUDGET, GRID, 0)
+            (data["lr_budget"], data["grid"], data["seed"]) == (lr_budget, GRID, 0)
             and set(data["splits"]) == set(SPLITS),
             f"Invalid protocol in rank {rank}",
         )
@@ -104,6 +104,8 @@ def validate(root, *, row_check=validate_row, predicted=False):
         else:
             require(heads is None, "Use check_resolution3.py for a predicted-crop run")
         current = data["model"], data["factor"], heads
+        if protocol_check is not None:
+            current += (protocol_check(data),)
         require(
             current[0] and current[1] > 0 and (settings is None or settings == current),
             f"Inconsistent checkpoint or patch size in rank {rank}",

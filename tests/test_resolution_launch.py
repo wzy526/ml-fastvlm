@@ -151,7 +151,7 @@ def test_reject_broken_sweep(tmp_path, bad):
         check3.validate(tmp_path)
 
 
-@pytest.mark.parametrize("experiment", ["resolution", "resolution3", "resolution4"])
+@pytest.mark.parametrize("experiment", ["resolution", "resolution3", "resolution4", "resolution5"])
 @pytest.mark.parametrize(("world", "mode"), [(1, "smoke"), (3, "full")])
 def test_resolution_launch(tmp_path, world, mode, experiment):
     # Neither probe requires a density checkpoint or eval repository.
@@ -161,12 +161,17 @@ def test_resolution_launch(tmp_path, world, mode, experiment):
         path.touch()
     e3 = experiment == "resolution3"
     e4 = experiment == "resolution4"
-    if e3 or e4:
+    e5 = experiment == "resolution5"
+    if e3 or e4 or e5:
         for name in ("loc/where_lm8_ce20.pt", "archive/heads/where_lm8_smcn_hd.pt"):
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
     make = factorial_shard if e4 else sweep_shard if e3 else shard
+    if e5:
+        from test_resolution5 import lr_shard
+
+        make = lr_shard
     for rank in range(world):
         (tmp_path / f"stub-{rank}").write_text(json.dumps(make(mode, rank, world)))
     stub = tmp_path / "torchrun"
@@ -184,7 +189,8 @@ else:
     world = int(args[args.index("--nproc_per_node")+1])
     assert world == 3 and "scripts/resolution_probe.py" in args
 out = Path(args[args.index("--out")+1])
-assert ("--locators" in args) == bool({"resolution3_v1", "resolution4_v1"}.intersection(out.parts))
+assert ("--locators" in args) == bool({"resolution3_v1", "resolution4_v1", "resolution5_v1"}.intersection(out.parts))
+assert ("--lr-sweep" in args) == ("resolution5_v1" in out.parts)
 assert ("--factorial" in args) == ("resolution4_v1" in out.parts)
 if "--locators" in args:
     i = args.index("--locators")
@@ -232,15 +238,18 @@ if os.environ.get("CORRUPT"):
     result = launch()
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"PASS {mode}" in result.stdout
-    if e4:
-        assert all(s in result.stdout for s in ("A-B-C+D interaction", "F-D", "Strict ABCD", "Strict AE"))
-        pointer = tmp_path / "logs" / ("resolution4.last" if mode == "full" else "resolution4.smoke.last")
-        assert Path(pointer.read_text().strip()) == tmp_path / "logs/resolution4_v1/trial"
+    if e4 or e5:
+        fields = ("A-B-C+D interaction", "F-D", "Strict ABCD", "Strict AE")
+        if e5:
+            fields = ("multi-xy", "swap", "P90", "vs 640", "relpos", "Strict", "nearest single")
+        assert all(s in result.stdout for s in fields)
+        pointer = tmp_path / "logs" / (experiment + (".last" if mode == "full" else ".smoke.last"))
+        assert Path(pointer.read_text().strip()) == tmp_path / f"logs/{experiment}_v1/trial"
         if mode == "smoke":
-            assert not (tmp_path / "logs/resolution4.last").exists()
+            assert not (tmp_path / "logs" / (experiment + ".last")).exists()
         assert launch(CORRUPT="1", RUN_ID="bad").returncode != 0
         assert Path(pointer.read_text().strip()).name == "trial"
-        assert not (tmp_path / "archive/resolution4_v1/bad/summary.txt").exists()
+        assert not (tmp_path / f"archive/{experiment}_v1/bad/summary.txt").exists()
     elif e3:
         assert all(x in result.stdout for x in ("3A", "3B", "cn_union", "fixed=", "broken=", "strict"))
         assert "centernet vs rel11" in result.stdout

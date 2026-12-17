@@ -12,6 +12,20 @@ from scripts.offset_feat_train import _place, nms_peaks
 from scripts.resolution_views import PEAK_CELLS, UNION_K, UNION_TAU
 
 
+def cn_boxes(cn):
+    """Keep the individual E3 boxes in descending peak order, before union."""
+    h, w, channels = cn.shape
+    if channels != 5 or not torch.isfinite(cn).all():
+        raise ValueError("Invalid CenterNet output")
+    boxes = []
+    for y, x in nms_peaks(cn[..., 0], UNION_K, 2, UNION_TAU):
+        o = cn[y, x]
+        width, height = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
+        box = _place((x + float(o[3])) / w, (y + float(o[4])) / h, width / w, height / h)
+        boxes.append(tuple(min(1.0, max(0.0, v)) for v in box))
+    return boxes
+
+
 def decode(where, cn, relative):
     """Three matched peak windows and the project's CenterNet box decoder without a native floor."""
     h, w = where.shape
@@ -28,12 +42,7 @@ def decode(where, cn, relative):
         y, x = divmod(int(logits.flatten().argmax()), w)
         return place(x + 0.5, y + 0.5, PEAK_CELLS, PEAK_CELLS)
 
-    boxes = []
-    for y, x in nms_peaks(cn[..., 0], UNION_K, 2, UNION_TAU):
-        o = cn[y, x]
-        width, height = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
-        boxes.append(place(x + float(o[3]), y + float(o[4]), width, height))
-    left, top, right, bottom = zip(*boxes)
+    left, top, right, bottom = zip(*cn_boxes(cn))
     return {
         "where": fixed(where),
         "centernet": fixed(cn[..., 0]),
@@ -76,7 +85,7 @@ class Locators:
         self.where = frozen(where_path, 1)
         self.cn = frozen(cn_path, 5)
 
-    def _read(self, lr, question, heads):
+    def _read(self, lr, question, heads, cn_only=False):
         backbone = self.backbone
         text = where_prefix(self.processor, lr, question, "train")
         enc = self.processor(text=[text], images=[lr], return_tensors="pt")
@@ -89,25 +98,34 @@ class Locators:
             rope = kwargs["position_embeddings"] if "position_embeddings" in kwargs else args[1]
             captured.append((hidden, rope))
 
-        hook = self.attention.register_forward_pre_hook(grab, with_kwargs=True)
+        hook = None if cn_only else self.attention.register_forward_pre_hook(grab, with_kwargs=True)
         try:
             out = backbone.forward(
                 **inp, output_hidden_states=heads, return_dict=True, use_cache=False, logits_to_keep=1
             )
         finally:
-            hook.remove()
+            if hook is not None:
+                hook.remove()
         ids = inp["input_ids"][0]
         img = (ids == backbone.model.config.image_token_id).nonzero().flatten()
         txt = torch.arange(int(img[-1]) + 1, ids.numel(), device=ids.device)
         h, w = lr.height // backbone.factor, lr.width // backbone.factor
-        if img.numel() != h * w or len(captured) != 1:
+        if img.numel() != h * w or (not cn_only and len(captured) != 1):
             raise ValueError("Invalid LR token grid or missing full attention")
+        if cn_only:
+            states = out.hidden_states[self.where_layer][0]
+            return cn_boxes(self.cn(states[img].reshape(h, w, -1), states[txt]))
         attn = image_attention(self.attention, *captured[0], img, txt).mean((0, 1)).reshape(h, w)
         if not heads:
             return attn
         states = out.hidden_states[self.where_layer][0]
         cells, text_states = states[img].reshape(h, w, -1), states[txt]
         return attn, self.where(cells, text_states), self.cn(cells, text_states)
+
+    @torch.inference_mode()
+    def boxes(self, lr, question):
+        """One actual locator pass. No neutral prompt or unrelated attention maps."""
+        return self._read(lr, question, True, cn_only=True)
 
     @torch.inference_mode()
     def __call__(self, lr, question):
