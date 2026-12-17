@@ -54,7 +54,11 @@ need() {
         [ -e "$p" ] || { say "missing $p"; exit 1; }
     done
 }
-need "$M2" "$W2" "$H2" "$LMMS_EVAL_DIR"
+need "$M2" "$W2"
+# Localization probes never load the density head or invoke lmms-eval.
+if [[ "$NAME" != intrinsic ]]; then
+    need "$H2" "$LMMS_EVAL_DIR"
+fi
 
 # SKIP_LOCK=1: a parent script already holds $L/lock and is calling this one.
 if [[ "${SKIP_LOCK:-0}" == 1 ]]; then

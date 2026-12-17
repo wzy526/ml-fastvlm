@@ -1,40 +1,60 @@
 #!/usr/bin/env bash
-# Is the LM's own location signal good enough without a trained head? On the 2B main model, one
-# LR forward per question with the where-prompt (question + "Zoomed-in view of the relevant
-# region:"), untrained maps over the LR cells next to the trained heads:
-#   attn<i>_last   layer i's attention from the prompt's last token to the image tokens
-#   attn<i>_text   the same from every text token after the image
-#   sim<i>         cosine of the mean text hidden state with each cell's (input of layer i)
-#   centre         the image centre (prior baseline)
-#   where_head     trained where-head (where_lm8_ce20.pt)
-#   centernet      trained CenterNet head (where_lm8_smcn_hd.pt)
-# Scored per map: top cell in a GT box, within 1 cell, distance (cells), targets found by 4 peaks,
-# mass on GT cells. Two sets: the sa1b_hd eval json (multi-target) and VisCoT held-out (one target).
-#   SMOKE=1 bash scripts/ablation/intrinsic.sh    16 rows of each
+# Frozen Qwen3.5-2B, LR 640. Compare the original maps with attention / neutral attention.
+# SA-1B also gets two prompts per eligible image, changing only the named object.
+# SMOKE=1 EVAL_NPROC=1 bash scripts/ablation/intrinsic.sh
+# EVAL_NPROC=8 bash scripts/ablation/intrinsic.sh
+# python3 scripts/ablation/check_intrinsic.py /tmp/ablation/intrinsic_v2/<run>
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+set -e
 WC=$A/heads/where_lm8_smcn_hd.pt
-SETS=(sa1b_hd:"$X/data/sa1b_hd_qa_eval.json" viscot:"$OSS_DATA/extra_0916/viscot_bbox.heldout.json")
-need "$WC" "$X/data/sa1b_hd_qa_eval.json" "$OSS_DATA/extra_0916/viscot_bbox.heldout.json"
-
-for s in "${SETS[@]}"; do
-    name=${s%%:*}
-    json=${s#*:}
-    n=$(python -c "import json; print(len(json.load(open('$json'))))")
-    held=$((n * 9 / 10))
-    [[ $name == viscot ]] && held=$((n * 8 / 10))
-    [ "$held" -gt 3000 ] && held=3000
-    log=$L/intrinsic_$name.log
-    [[ "${SMOKE:-0}" == 1 ]] && { held=16; log=$L/smoke_intrinsic_$name.log; }
-    if ! grep -q "\[oft\] intrinsic all" "$log" 2>/dev/null; then
-        say "intrinsic: $name ($held rows)"
-        torchrun --nproc_per_node "$EVAL_NPROC" --master_port "$PORT" scripts/offset_feat_train.py \
-            --model_path "$M2" --where_head_pt "$W2" --box_head_pt "$WC" --n_win 1 \
-            --crop_tok 400 --pe global --dat_alpha 0.8 --dat_ratio 0 --train_json "$json" \
-            --image_root "$HOME/sft_data/train_split" --max_train 1 --held_from_train "$held" \
-            --steps 0 --cfgs crop --train_cfg crop --cerr_only --intrinsic > "$log" 2>&1
-        PORT=$((PORT + 10))
+SA=$X/data/sa1b_hd_qa_eval.json
+VC=$OSS_DATA/extra_0916/viscot_bbox.heldout.json
+need "$WC" "$SA" "$VC"
+mode=full
+[[ "${SMOKE:-0}" == 1 ]] && mode=smoke
+run=${RUN_ID:-${mode}_$(date +%Y%m%d_%H%M%S)_$$}
+dir=$L/intrinsic_v2/$run
+mkdir -p "$L/intrinsic_v2"
+mkdir "$dir" || { say "choose a fresh RUN_ID (already exists: $dir)"; exit 1; }
+echo "$mode" > "$dir/mode"
+say "$mode run $dir, $EVAL_NPROC rank(s)"
+for name in sa1b_hd viscot; do
+    json=$VC
+    fraction=8
+    flags=(--intrinsic)
+    if [[ "$name" == sa1b_hd ]]; then
+        json=$SA
+        fraction=9
+        flags+=(--intrinsic_pairs)
     fi
-    grep -q "\[oft\] intrinsic all" "$log" || { say "intrinsic $name FAILED, see $log"; exit 1; }
-    grep -a "\[oft\] intrinsic all" "$log" | while IFS= read -r line; do say "  $name $line"; done
+    n=$(python -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "$json")
+    held=$((n * fraction / 10))
+    [[ "$held" -gt 3000 ]] && held=3000
+    expected=$held
+    if [[ "$mode" == smoke ]]; then
+        expected=16
+        flags+=(--held_eval_n 16)
+    fi
+    echo "$expected" > "$dir/$name.expected"
+    log=$dir/$name.log
+    say "$name ($expected rows) -> $log"
+    if ! torchrun --nproc_per_node "$EVAL_NPROC" --master_port "$PORT" scripts/offset_feat_train.py \
+        --model_path "$M2" --where_head_pt "$W2" --box_head_pt "$WC" --n_win 1 \
+        --crop_tok 400 --pe global --dat_alpha 0.8 --dat_ratio 0 --train_json "$json" \
+        --image_root "$HOME/sft_data/train_split" --max_train 1 --held_from_train "$held" \
+        --steps 0 --cfgs crop --train_cfg crop --cerr_only "${flags[@]}" \
+        --out "$dir/$name.json" > "$log" 2>&1; then
+        say "FAILED $name, see $log"
+        tail -n 35 "$log"
+        exit 1
+    fi
+    PORT=$((PORT + 10))
 done
-say "done"
+python scripts/ablation/check_intrinsic.py "$dir" | tee "$dir/summary.txt"
+if [[ "$mode" == full ]]; then
+    archive=$A/intrinsic_v2/$run
+    mkdir -p "$archive"
+    cp "$dir"/{mode,*.expected,*.json,summary.txt} "$archive/"
+    say "archived $archive"
+fi
+say "done $dir"

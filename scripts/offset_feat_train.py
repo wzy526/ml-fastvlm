@@ -582,6 +582,8 @@ def main():
                     help="with --cerr_only: also score untrained location maps read from the LM itself "
                          "(attention of the text to the image in each full-attention layer, hidden-state "
                          "similarity), next to the trained where-head / CenterNet head")
+    ap.add_argument("--intrinsic_pairs", action="store_true",
+                    help="also change just the named target on SA-1B relpos/pick images (one pair per image)")
     ap.add_argument("--cerr_only", action="store_true",
                     help="held-out eval prints centre / recall / margin only: skip the window ViT and the answer loss")
     ap.add_argument("--train_json", default=None)
@@ -701,6 +703,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--save", default=None)
     args = ap.parse_args()
+    if args.intrinsic_pairs and not args.intrinsic:
+        ap.error("--intrinsic_pairs requires --intrinsic")
+    if args.intrinsic and (not args.cerr_only or args.steps or args.eval_dataset or args.composite):
+        ap.error("--intrinsic requires --cerr_only --steps 0 on unmodified held-out images")
     if args.save_best and args.held_from_train <= 0 and not args.eval_dataset:
         raise ValueError("--save_best requires --held_from_train > 0")
     if not args.eval_dataset and not args.train_json:
@@ -773,16 +779,16 @@ def main():
     if args.intrinsic:
         if backbone.family != "qwen3_5":
             raise SystemExit("--intrinsic reads Qwen3.5's gated full attention")
-        for i, layer in enumerate(backbone.language_model.layers):
-            if getattr(layer, "layer_type", "") != "full_attention":
-                continue
+        import intrinsic_probe as probe
+        attn_layers = probe.full_layers(backbone.language_model.layers)
+        for i in attn_layers:
+            layer = backbone.language_model.layers[i]
 
             def grab(mod, a, kw, i=i):
                 if cap.get("on"):
                     cap[i] = (a[0] if a else kw["hidden_states"],
                               kw["position_embeddings"] if "position_embeddings" in kw else a[1])
             layer.self_attn.register_forward_pre_hook(grab, with_kwargs=True)
-            attn_layers.append(i)
         say(f"[oft] intrinsic maps from the full-attention layers {attn_layers}")
 
     def intrinsic_maps(out, ids, is_img, gh, gw):
@@ -792,24 +798,14 @@ def main():
         heads (recomputed from the layer's own q / k, as its forward does). sim<i>: cosine of the mean
         text hidden state with each cell's, input of layer i (shifted to >= 0). centre: the image
         centre, a prior baseline."""
-        from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb
         img = torch.nonzero(is_img).flatten()
         txt = torch.arange(int(img[-1]) + 1, ids.shape[0], device=ids.device)
         maps = {}
         for i in attn_layers:
-            h, (cos, sin) = cap[i]
-            a = backbone.language_model.layers[i].self_attn
-            hd, N = a.head_dim, h.shape[1]
-            qs = a.q_norm(a.q_proj(h).view(1, N, -1, hd * 2)[..., :hd]).transpose(1, 2)
-            ks = a.k_norm(a.k_proj(h).view(1, N, -1, hd)).transpose(1, 2)
-            qs, ks = apply_rotary_pos_emb(qs, ks, cos, sin)
-            ks = ks.repeat_interleave(qs.shape[1] // ks.shape[1], dim=1)
-            s = (qs[:, :, txt].float() @ ks.float().transpose(-1, -2)) * getattr(a, "scaling", hd ** -0.5)
-            s = s.masked_fill(torch.arange(N, device=s.device)[None, None, None] > txt[None, None, :, None],
-                              float("-inf"))
-            p = torch.softmax(s, -1)[..., img]
-            maps[f"attn{i}_last"] = p[0, :, -1].mean(0).reshape(gh, gw)
-            maps[f"attn{i}_text"] = p[0].mean((0, 1)).reshape(gh, gw)
+            h, rope = cap.pop(i)
+            p = probe.image_attention(backbone.language_model.layers[i].self_attn, h, rope, img, txt)
+            maps[f"attn{i}_last"] = p[:, -1].mean(0).reshape(gh, gw)
+            maps[f"attn{i}_text"] = p.mean((0, 1)).reshape(gh, gw)
         for i in sorted(set(attn_layers) | {args.where_layer}):
             hs_ = out.hidden_states[i][0].float()
             c = F.cosine_similarity(hs_[img], hs_[txt].mean(0, keepdim=True), dim=-1)
@@ -1082,6 +1078,39 @@ def main():
         box = [(ox + b[0] * W) / Wc, (oy + b[1] * H) / Hc, (ox + b[2] * W) / Wc, (oy + b[3] * H) / Hc] if b else None
         return canvas, box
 
+    def read_prefix(lr_img, q, gh_l, gw_l, has_box):
+        text = where_prefix(processor, lr_img, q, "train")
+        inp = processor(text=[text], images=[lr_img], return_tensors="pt")
+        inp = {k: v.to(dev) for k, v in inp.items() if torch.is_tensor(v)}
+        inp["pixel_values"] = inp["pixel_values"].to(dtype)
+        set_lora(False)                       # the where-head was trained on the stock LM's layer 8
+        cap["on"] = bool(attn_layers) and args.cerr_only
+        try:
+            opts = {"logits_to_keep": 1} if args.intrinsic else {}
+            out = backbone.forward(**inp, output_hidden_states=True, return_dict=True, use_cache=False, **opts)
+        finally:
+            set_lora(True)
+            cap["on"] = False
+        ids = inp["input_ids"][0]
+        is_img = ids == image_id
+        hs = out.hidden_states[args.where_layer][0]
+        cells = hs[is_img]
+        if cells.shape[0] != gh_l * gw_l:
+            if args.intrinsic:
+                raise ValueError("image tokens do not match the LR grid")
+            return None
+        logits = model.where_head(cells.reshape(gh_l, gw_l, -1), hs[int(torch.nonzero(is_img)[-1]) + 1:])
+        bout = None
+        if box_head is not None and has_box:
+            bout = box_head(cells.reshape(gh_l, gw_l, -1).float(), hs[int(torch.nonzero(is_img)[-1]) + 1:].float())
+        maps = {}
+        if args.intrinsic:
+            maps = intrinsic_maps(out, ids, is_img, gh_l, gw_l)
+            maps["where_head"] = torch.softmax(logits.float().flatten(), 0).reshape(gh_l, gw_l)
+            if bout is not None:
+                maps["centernet"] = torch.softmax(bout[..., 0].float().flatten(), 0).reshape(gh_l, gw_l)
+        return cells, logits, bout, maps
+
     @torch.no_grad()
     def prepare(row):
         image = row["image"] if row.get("image") is not None else Image.open(row["path"])
@@ -1098,28 +1127,11 @@ def main():
         thw = processor.image_processor(images=[image], return_tensors="pt")["image_grid_thw"][0]
         lr_img = image.resize((int(thw[2]) * ps, int(thw[1]) * ps), Image.BICUBIC)
         q = row["q"]
-        text = where_prefix(processor, lr_img, q, "train")
-        inp = processor(text=[text], images=[lr_img], return_tensors="pt")
-        inp = {k: v.to(dev) for k, v in inp.items() if torch.is_tensor(v)}
-        inp["pixel_values"] = inp["pixel_values"].to(dtype)
-        set_lora(False)                       # the where-head was trained on the stock LM's layer 8
-        cap["on"] = bool(attn_layers) and args.cerr_only
-        try:
-            out = backbone.forward(**inp, output_hidden_states=True, return_dict=True, use_cache=False)
-        finally:
-            set_lora(True)
-            cap["on"] = False
-        ids = inp["input_ids"][0]
-        is_img = ids == image_id
         gh_l, gw_l = int(thw[1]) // ms, int(thw[2]) // ms
-        hs = out.hidden_states[args.where_layer][0]
-        cells = hs[is_img]
-        if cells.shape[0] != gh_l * gw_l:
+        prefix = read_prefix(lr_img, q, gh_l, gw_l, row_box is not None)
+        if prefix is None:
             return None
-        logits = model.where_head(cells.reshape(gh_l, gw_l, -1), hs[int(torch.nonzero(is_img)[-1]) + 1:])
-        bout = None
-        if box_head is not None and row_box is not None:
-            bout = box_head(cells.reshape(gh_l, gw_l, -1).float(), hs[int(torch.nonzero(is_img)[-1]) + 1:].float())
+        cells, logits, bout, maps = prefix
         if args.cerr_only:
             if row_box is None:
                 return None
@@ -1127,12 +1139,23 @@ def main():
             e = centre_error(gts, logits, bout, gh_l, gw_l,
                              min(args.crop_tok * factor ** 2 / float(W * H), 1.0), size_scale=box_scale)
             if args.intrinsic:
-                maps = intrinsic_maps(out, ids, is_img, gh_l, gw_l)
-                cap.clear()
-                maps["where_head"] = torch.softmax(logits.float().reshape(-1), 0).reshape(gh_l, gw_l)
-                if bout is not None:
-                    maps["centernet"] = torch.softmax(bout[..., 0].float().reshape(-1), 0).reshape(gh_l, gw_l)
+                # The same image and hint are used throughout. No answer or coordinates enter the prompt.
+                neutral = read_prefix(lr_img, probe.NEUTRAL, gh_l, gw_l, True)[3]
+
+                def with_relative(raw):
+                    rel = {"rel" + k[4:]: probe.relative_map(raw[k], v)
+                           for k, v in neutral.items() if k.startswith("attn")}
+                    return {**raw, **rel}
+
+                maps = with_relative(maps)
                 e["intr"] = {k: map_error(gts, v, gh_l, gw_l) for k, v in maps.items()}
+                e["qtype"] = row.get("qtype")
+                e["index"] = row["probe_index"]
+                if row.get("probe_pair"):
+                    names, boxes = zip(*row["probe_pair"])
+                    two = [with_relative(read_prefix(lr_img, f"Where is the {name}?", gh_l, gw_l, True)[3])
+                           for name in names]
+                    e["pair"] = probe.pair_metrics(*two, boxes)
             return {"cerr": e}
         hd_w, hd_h = dat_mod._where_hd_size(image, thw, 3, 5017600, patch_size=ps, merge_size=ms)
         full = None
@@ -1477,8 +1500,20 @@ def main():
         raise ValueError("No training rows remain after --held_from_train")
     if opt is None and args.steps > 0:
         raise SystemExit("nothing to train: --train_cfg fzero / crop / dat needs --lora_r > 0 (or --steps 0)")
+    if args.intrinsic_pairs and args.held_eval_n > 0:
+        # Exercise the pair path even in a short smoke run. Full runs keep the original split/order.
+        candidates = probe.pair_indices(held)
+        preferred = set(list(candidates)[:args.held_eval_n // 2])
+        held = [held[i] for i in sorted(preferred)] + [r for i, r in enumerate(held) if i not in preferred]
     if args.held_eval_n > 0:
         held = held[:args.held_eval_n]
+    if args.intrinsic:
+        pairs = probe.pair_indices(held) if args.intrinsic_pairs else {}
+        if args.intrinsic_pairs and not pairs:
+            raise ValueError("No named SA-1B pairs. Check relpos/pick phrase and bboxes in the eval JSON.")
+        for i, row in enumerate(held):
+            row.update(probe_index=i, probe_pair=pairs.get(i))
+        say(f"[oft] intrinsic neutral={probe.NEUTRAL!r} pair candidates={len(pairs)}")
     pool.extend(r["path"] for r in train)
     say(f"[oft] train {len(train)}  held-out {len(held)}" + (f"  composite {args.composite}px" if args.composite else ""))
     mine_held = held[rank::world]
@@ -1506,6 +1541,8 @@ def main():
                 continue
             if "cerr" in pr:
                 cerrs.append(pr["cerr"])
+            if args.intrinsic and (hi == 0 or (hi + 1) % 25 == 0 or hi + 1 == len(mine_held)):
+                say(f"[oft] intrinsic progress rank0 {hi+1}/{len(mine_held)}")
             if args.cerr_only:
                 continue
             L, IB, mo = {}, {}, 0.0
@@ -1534,6 +1571,22 @@ def main():
             parts = [None] * world
             dist.all_gather_object(parts, cerrs)
             cerrs = [e for p in parts for e in p]
+        if args.intrinsic:
+            cerrs.sort(key=lambda e: e["index"])
+            if not cerrs or [e["index"] for e in cerrs] != list(range(len(held))):
+                raise ValueError("Incomplete intrinsic probe after gathering ranks")
+            valid = sum(bool(e.get("pair")) for e in cerrs)
+            say(f"[oft] intrinsic valid pairs={valid}/{len(pairs)} (shared LR cells excluded)")
+            if args.intrinsic_pairs and not valid:
+                raise ValueError("No spatially distinguishable SA-1B pairs")
+            if rank == 0 and args.out:
+                records = [{k: e[k] for k in ("index", "qtype", "n", "intr", "pair") if k in e} for e in cerrs]
+                report = dict(layers=attn_layers, neutral=probe.NEUTRAL, rows=records,
+                              seed=args.seed, lr_tok=args.lr_tok, where_layer=args.where_layer,
+                              pair_candidates=len(pairs), held=len(held))
+                with open(args.out + ".tmp", "w") as f:
+                    json.dump(report, f, allow_nan=False)
+                os.replace(args.out + ".tmp", args.out)
         if cerrs:
             d = np.array([e["w_dist"] for e in cerrs])
             say(f"[oft] where-head top cell vs GT: in box {np.mean([e['w_in'] for e in cerrs]):.3f}  centre distance "
