@@ -68,9 +68,9 @@ class IntrinsicTests(unittest.TestCase):
         ]
         pairs = probe.pair_indices(rows)
         self.assertEqual(list(pairs), [4])
-        self.assertEqual(pairs[4], (("bird", a), ("car", b)))
+        self.assertEqual(probe.select_pair(pairs[4], 3, 3), (("bird", a), ("car", b)))
         pick = dict(row, qtype="pick", phrase="bird | car | desk", boxes=[a, a, b])
-        self.assertEqual(probe.pair_indices([pick])[0][1], ("desk", b))
+        self.assertEqual(probe.select_pair(probe.pair_indices([pick])[0], 3, 3)[1], ("desk", b))
 
     def test_switch_requires_preferring_the_correct_object_in_both_queries(self):
         a = torch.tensor([[4.0, 4.0, 1.0], [1.0, 1.0, 1.0]])
@@ -92,6 +92,14 @@ class IntrinsicTests(unittest.TestCase):
         self.assertEqual(score(a, b)["match"], 1.0)
         self.assertEqual(score(a, b)["peak_both"], 1.0)
         self.assertIsNone(probe.pair_metrics({"m": a}, {"m": b}, ([0, 0, 0.1, 0.1], [0.11, 0, 0.2, 0.1])))
+
+    def test_pick_uses_third_target_if_first_two_share_a_cell(self):
+        a, b, c = [0, 0, 0.1, 0.1], [0.11, 0, 0.2, 0.1], [0.8, 0.8, 1, 1]
+        row = {"qtype": "pick", "path": "im", "phrase": "bird | car | desk", "boxes": [a, b, c]}
+        candidates = probe.pair_indices([row])[0]
+        self.assertEqual(probe.select_pair(candidates, 3, 3), (("bird", a), ("desk", c)))
+        self.assertEqual(probe.select_pair(candidates, 10, 10), (("bird", a), ("car", b)))
+        self.assertIsNone(probe.select_pair(candidates, 1, 1))
 
     def test_real_qwen_prefill_through_report(self):
         import json

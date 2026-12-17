@@ -44,10 +44,10 @@ def relative_map(question, neutral):
 
 
 def pair_indices(rows):
-    """One distinct named pair per image. SA-1B relpos and pick preserve phrase/box order."""
-    pairs, seen = {}, set()
+    """Group possible noun swaps at one row per image, before sharding across ranks."""
+    pairs, owner = {}, {}
     for i, row in enumerate(rows):
-        if row.get("qtype") not in ("relpos", "pick") or row["path"] in seen:
+        if row.get("qtype") not in ("relpos", "pick"):
             continue
         labels = [s.strip() for s in (row.get("phrase") or "").split("|")]
         boxes = row["boxes"]
@@ -58,10 +58,26 @@ def pair_indices(rows):
                 continue
             if min(x[2], y[2]) > max(x[0], y[0]) and min(x[3], y[3]) > max(x[1], y[1]):
                 continue
-            pairs[i] = ((a, x), (b, y))
-            seen.add(row["path"])
-            break
+            index = owner.setdefault(row["path"], i)
+            pairs.setdefault(index, []).append(((a, x), (b, y)))
     return pairs
+
+
+def _pair_masks(boxes, h, w, device):
+    y = torch.arange(h, device=device)[:, None]
+    x = torch.arange(w, device=device)[None, :]
+    a, b = [(x + 1 > l * w) & (x < r * w) & (y + 1 > t * h) & (y < d * h) for l, t, r, d in boxes]
+    if not (a.any() and b.any()) or (a & b).any():
+        return None
+    return a, b
+
+
+def select_pair(candidates, h, w):
+    """Choose using only the actual grid and annotations, before scoring either query."""
+    for pair in candidates:
+        if _pair_masks([box for _, box in pair], h, w, "cpu") is not None:
+            return pair
+    return None
 
 
 def pair_metrics(first, second, boxes):
@@ -75,11 +91,10 @@ def pair_metrics(first, second, boxes):
     names = list(first)
     m = torch.stack([torch.stack([maps[name] for name in names]) for maps in (first, second)]).float()
     h, w = m.shape[-2:]
-    y = torch.arange(h, device=m.device)[:, None]
-    x = torch.arange(w, device=m.device)[None, :]
-    a, b = [(x + 1 > l * w) & (x < r * w) & (y + 1 > t * h) & (y < d * h) for l, t, r, d in boxes]
-    if not (a.any() and b.any()) or (a & b).any():
+    masks = _pair_masks(boxes, h, w, m.device)
+    if masks is None:
         return None
+    a, b = masks
     m = m / m.sum((-2, -1), keepdim=True).clamp_min(1e-12)
     if not torch.isfinite(m).all():
         raise ValueError("Non-finite localization map")

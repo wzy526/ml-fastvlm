@@ -1151,8 +1151,9 @@ def main():
                 e["intr"] = {k: map_error(gts, v, gh_l, gw_l) for k, v in maps.items()}
                 e["qtype"] = row.get("qtype")
                 e["index"] = row["probe_index"]
-                if row.get("probe_pair"):
-                    names, boxes = zip(*row["probe_pair"])
+                pair = probe.select_pair(row["probe_pairs"], gh_l, gw_l)
+                if pair is not None:
+                    names, boxes = zip(*pair)
                     two = [with_relative(read_prefix(lr_img, f"Where is the {name}?", gh_l, gw_l, True)[3])
                            for name in names]
                     e["pair"] = probe.pair_metrics(*two, boxes)
@@ -1512,7 +1513,7 @@ def main():
         if args.intrinsic_pairs and not pairs:
             raise ValueError("No named SA-1B pairs. Check relpos/pick phrase and bboxes in the eval JSON.")
         for i, row in enumerate(held):
-            row.update(probe_index=i, probe_pair=pairs.get(i))
+            row.update(probe_index=i, probe_pairs=pairs.get(i, ()))
         say(f"[oft] intrinsic neutral={probe.NEUTRAL!r} pair candidates={len(pairs)}")
     pool.extend(r["path"] for r in train)
     say(f"[oft] train {len(train)}  held-out {len(held)}" + (f"  composite {args.composite}px" if args.composite else ""))

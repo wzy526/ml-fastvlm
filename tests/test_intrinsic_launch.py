@@ -96,6 +96,17 @@ with open(args[args.index('--out')+1], 'w') as f:
             self.assertEqual(len(json.loads((dest / f"{name}.json").read_text())["rows"]), expected)
         self.assertIn("PASS full", (dest / "summary.txt").read_text())
 
+    def test_full_cannot_reuse_another_nodes_archive(self):
+        self.env["SMOKE"] = "0"
+        dest = Path(self.env["A"]) / "intrinsic_v2/trial"
+        dest.mkdir(parents=True)
+        original = dest / "summary.txt"
+        original.write_text("other node")
+        result = self.launch()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(original.read_text(), "other node")
+        self.assertFalse((self.run_dir / "sa1b_hd.log").exists())
+
     def test_fail_closed(self):
         for failure in ("launch", "maps", "pairs"):
             with self.subTest(failure=failure):

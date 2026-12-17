@@ -16,6 +16,12 @@ run=${RUN_ID:-${mode}_$(date +%Y%m%d_%H%M%S)_$$}
 dir=$L/intrinsic_v2/$run
 mkdir -p "$L/intrinsic_v2"
 mkdir "$dir" || { say "choose a fresh RUN_ID (already exists: $dir)"; exit 1; }
+if [[ "$mode" == full ]]; then
+    # A different node can have an empty /tmp and the same shared archive.
+    archive=$A/intrinsic_v2/$run
+    mkdir -p "$A/intrinsic_v2"
+    mkdir "$archive" || { say "cannot reserve $archive, choose a fresh RUN_ID"; exit 1; }
+fi
 echo "$mode" > "$dir/mode"
 say "$mode run $dir, $EVAL_NPROC rank(s)"
 for name in sa1b_hd viscot; do
@@ -52,8 +58,6 @@ for name in sa1b_hd viscot; do
 done
 python scripts/ablation/check_intrinsic.py "$dir" | tee "$dir/summary.txt"
 if [[ "$mode" == full ]]; then
-    archive=$A/intrinsic_v2/$run
-    mkdir -p "$archive"
     cp "$dir"/{mode,*.expected,*.json,summary.txt} "$archive/"
     say "archived $archive"
 fi
