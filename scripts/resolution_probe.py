@@ -1,4 +1,4 @@
-"""Experiments 2 and 3. Does reading original pixels help at fixed geometry and cost?
+"""Experiments 2–4. Does reading original pixels help at fixed geometry and cost?
 
 One unpadded prefill per condition. All two-image inputs share a single prompt,
 native M-RoPE grid and LR embedding. Only the second visual token block changes.
@@ -9,6 +9,7 @@ The single-image reference has no hint or repeated question. Its comparison
 with a two-image prompt includes the effect of extra tokens and instructions.
 Boxes choose the oracle view offline. No coordinates enter the prompt.
 --locators adds E3 predicted crops and a source-resolution sweep in place of E2 controls.
+--factorial replaces the sweep with E4 paired centre and extent interventions.
 """
 
 import argparse
@@ -26,6 +27,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ldat_eval.backbone import load_backbone
 from scripts.offset_conv_train import load_rows
+from scripts.resolution_geometry import factorial_windows, score_factorial
 from scripts.resolution_views import (
     GRID,
     LR_BUDGET,
@@ -76,7 +78,7 @@ def answer_score(logits, labels, choices):
 
 
 @torch.inference_mode()
-def evaluate(backbone, processor, row, split, grid=GRID, locators=None):
+def evaluate(backbone, processor, row, split, grid=GRID, locators=None, factorial=False):
     from llava.model.where_dat import WHERE_HINT
 
     model, tok = backbone.model, processor.tokenizer
@@ -164,11 +166,18 @@ def evaluate(backbone, processor, row, split, grid=GRID, locators=None):
     else:
         # Only grid geometry is used from the placeholder. score() replaces every image slot.
         paired = prompt(Image.new("RGB", (side, side)))
-        sweep, sizes = score_sweep(
-            lr, original, backbone.factor, side, target, predicted, lambda view: score(paired, view)
-        )
-        scores.update(sweep)
-        geometry = {"predicted": predicted, "sources": sizes}
+
+        def score_view(view):
+            return score(paired, view)
+
+        if factorial:
+            arms, _, _ = factorial_windows(target, predicted["cn_union"])
+            scores.update(score_factorial(lr, original, side, arms, score_view))
+            geometry = {"predicted": predicted, "arms": arms}
+        else:
+            sweep, sizes = score_sweep(lr, original, backbone.factor, side, target, predicted, score_view)
+            scores.update(sweep)
+            geometry = {"predicted": predicted, "sources": sizes}
     return {
         "image": hashlib.sha256(os.path.normpath(row["path"]).encode()).hexdigest(),
         "qtype": row.get("qtype") or "other",
@@ -192,7 +201,10 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--mode", choices=SAMPLES, required=True)
     parser.add_argument("--locators", nargs=2, metavar=("WHERE", "CENTERNET"))
+    parser.add_argument("--factorial", action="store_true")
     args = parser.parse_args()
+    if args.factorial and not args.locators:
+        parser.error("--factorial requires --locators")
     rank, world, local = (
         int(os.environ.get(key, default))
         for key, default in (("RANK", 0), ("WORLD_SIZE", 1), ("LOCAL_RANK", 0))
@@ -227,9 +239,10 @@ def main():
         records = []
         for i in range(rank, len(data), world):
             try:
-                records.append(
-                    dict(index=i, **evaluate(backbone, processor, data[i], split, locators=locators))
+                result = evaluate(
+                    backbone, processor, data[i], split, locators=locators, factorial=args.factorial
                 )
+                records.append(dict(index=i, **result))
             except Exception as exc:
                 raise RuntimeError(f"{split} index={i}, rank={rank}: {exc}") from exc
             if len(records) == 1 or len(records) % 10 == 0 or i + world >= len(data):

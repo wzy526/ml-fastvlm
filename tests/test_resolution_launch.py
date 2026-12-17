@@ -151,7 +151,7 @@ def test_reject_broken_sweep(tmp_path, bad):
         check3.validate(tmp_path)
 
 
-@pytest.mark.parametrize("experiment", ["resolution", "resolution3"])
+@pytest.mark.parametrize("experiment", ["resolution", "resolution3", "resolution4"])
 @pytest.mark.parametrize(("world", "mode"), [(1, "smoke"), (3, "full")])
 def test_resolution_launch(tmp_path, world, mode, experiment):
     # Neither probe requires a density checkpoint or eval repository.
@@ -160,12 +160,13 @@ def test_resolution_launch(tmp_path, world, mode, experiment):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     e3 = experiment == "resolution3"
-    if e3:
+    e4 = experiment == "resolution4"
+    if e3 or e4:
         for name in ("loc/where_lm8_ce20.pt", "archive/heads/where_lm8_smcn_hd.pt"):
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
-    make = sweep_shard if e3 else shard
+    make = factorial_shard if e4 else sweep_shard if e3 else shard
     for rank in range(world):
         (tmp_path / f"stub-{rank}").write_text(json.dumps(make(mode, rank, world)))
     stub = tmp_path / "torchrun"
@@ -183,7 +184,8 @@ else:
     world = int(args[args.index("--nproc_per_node")+1])
     assert world == 3 and "scripts/resolution_probe.py" in args
 out = Path(args[args.index("--out")+1])
-assert ("--locators" in args) == ("resolution3_v1" in out.parts)
+assert ("--locators" in args) == bool({"resolution3_v1", "resolution4_v1"}.intersection(out.parts))
+assert ("--factorial" in args) == ("resolution4_v1" in out.parts)
 if "--locators" in args:
     i = args.index("--locators")
     assert [Path(x).name for x in args[i+1:i+3]] == ["where_lm8_ce20.pt", "where_lm8_smcn_hd.pt"]
@@ -193,6 +195,8 @@ if os.environ.get("BROKEN"):
     sys.exit(1)
 for rank in range(world):
     shutil.copy(Path(os.environ["X"]) / f"stub-{rank}", out / f"rank-{rank}.json")
+if os.environ.get("CORRUPT"):
+    (out / "rank-0.json").write_text("{}")
 """)
     stub.chmod(0o755)
     (tmp_path / "python").symlink_to(stub)
@@ -228,7 +232,16 @@ for rank in range(world):
     result = launch()
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"PASS {mode}" in result.stdout
-    if e3:
+    if e4:
+        assert all(s in result.stdout for s in ("A-B-C+D interaction", "F-D", "Strict ABCD", "Strict AE"))
+        pointer = tmp_path / "logs" / ("resolution4.last" if mode == "full" else "resolution4.smoke.last")
+        assert Path(pointer.read_text().strip()) == tmp_path / "logs/resolution4_v1/trial"
+        if mode == "smoke":
+            assert not (tmp_path / "logs/resolution4.last").exists()
+        assert launch(CORRUPT="1", RUN_ID="bad").returncode != 0
+        assert Path(pointer.read_text().strip()).name == "trial"
+        assert not (tmp_path / "archive/resolution4_v1/bad/summary.txt").exists()
+    elif e3:
         assert all(x in result.stdout for x in ("3A", "3B", "cn_union", "fixed=", "broken=", "strict"))
         assert "centernet vs rel11" in result.stdout
     else:
@@ -240,3 +253,51 @@ for rank in range(world):
         assert launch(L=str(tmp_path / "another_node")).returncode != 0
     result = launch(BROKEN="1", RUN_ID="failed")
     assert result.returncode != 0 and "simulated worker failure" in result.stdout
+
+
+def factorial_shard(mode, rank, world):
+    from scripts.resolution_geometry import factorial_windows
+
+    data = sweep_shard(mode, rank, world)
+    for rows in data["splits"].values():
+        for row in rows:
+            del row["sources"]
+            arms, _, _ = factorial_windows(row["target"], row["predicted"]["cn_union"])
+            row["arms"] = {k: list(v) for k, v in arms.items()}
+            row["scores"] = {
+                "LR-only": row["scores"]["LR-only"],
+                **{
+                    f"{arm}-{level}": row["scores"][f"gt-{level}"].copy()
+                    for arm in "ABCDEF"
+                    for level in ("640", "native")
+                },
+            }
+    return data
+
+
+@pytest.mark.parametrize("bad", ["arm", "size", "baseline", "score", "source", "duplicate", "margin"])
+def test_reject_broken_factorial(tmp_path, bad):
+    from scripts.ablation import check_resolution4 as check4
+
+    (tmp_path / "mode").write_text("smoke")
+    (tmp_path / "world").write_text("1")
+    data = factorial_shard("smoke", 0, 1)
+    row = data["splits"]["sa1b_hd"][0]
+    if bad == "arm":
+        row["arms"]["B"][0] += 0.01
+    elif bad == "size":
+        row["second_tokens"] = 200
+    elif bad == "baseline":
+        del row["scores"]["LR-only"]
+    elif bad == "score":
+        del row["scores"]["F-native"]
+    elif bad == "source":
+        row["original_size"] = row["lr_size"]
+    elif bad == "duplicate":
+        # Full-frame GT, so the doubled and capped window E equals A.
+        row["scores"]["E-native"]["ce"] += 0.5
+    elif bad == "margin":
+        row["scores"]["C-native"]["margin"] = float("nan")
+    (tmp_path / "rank-0.json").write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        check4.validate(tmp_path)

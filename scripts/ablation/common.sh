@@ -55,10 +55,10 @@ need() {
     done
 }
 need "$M2"
-# The resolution oracle uses the backbone alone. Neither probe invokes lmms-eval.
+# The resolution oracle uses the backbone alone. None of the probes invoke lmms-eval.
 if [[ "$NAME" != resolution ]]; then
     need "$W2"
-    if [[ "$NAME" != intrinsic && "$NAME" != resolution3 ]]; then
+    if [[ "$NAME" != intrinsic && "$NAME" != resolution3 && "$NAME" != resolution4 ]]; then
         need "$H2" "$LMMS_EVAL_DIR"
     fi
 fi

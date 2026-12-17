@@ -10,11 +10,14 @@ vc=$OSS_DATA/extra_0916/viscot_bbox.heldout.json
 need "$sa" "$vc"
 probe=resolution
 flags=(--model "$M2")
-if [[ "$NAME" == resolution3 ]]; then
-    probe=resolution3
+if [[ "$NAME" == resolution3 || "$NAME" == resolution4 ]]; then
+    probe=$NAME
     cn=$A/heads/where_lm8_smcn_hd.pt
     need "$W2" "$cn"
     flags+=(--locators "$W2" "$cn")
+    if [[ "$probe" == resolution4 ]]; then
+        flags+=(--factorial)
+    fi
 fi
 mode=full
 [[ "${SMOKE:-0}" == 1 ]] && mode=smoke
@@ -46,9 +49,19 @@ if ! "${launcher[@]}" scripts/resolution_probe.py "${flags[@]}" --mode "$mode" \
     tail -n 35 "$log"
     exit 1
 fi
-python "scripts/ablation/check_${probe}.py" "$dir" | tee "$dir/summary.txt"
+checks=("$dir")
+if [[ "$probe" == resolution4 ]]; then
+    checks+=(--expect "$mode")
+fi
+python "scripts/ablation/check_${probe}.py" "${checks[@]}" | tee "$dir/summary.txt"
 if [[ "$mode" == full ]]; then
     cp "$dir"/{mode,world,rank-*.json,summary.txt} "$archive/"
     say "archived $archive"
+fi
+if [[ "$probe" == resolution4 ]]; then
+    pointer=$L/resolution4.last
+    [[ "$mode" == smoke ]] && pointer=$L/resolution4.smoke.last
+    echo "$dir" > "$pointer.$$"
+    mv "$pointer.$$" "$pointer"
 fi
 say "done $dir"

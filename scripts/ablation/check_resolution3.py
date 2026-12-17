@@ -21,13 +21,11 @@ from scripts.resolution_views import (
 )
 
 
-def validate_row(row, split, factor):
+def validate_predicted(row, split, factor, required):
     prefix = f"{split} index {row['index']}"
-    base.validate_scores(row, split, factor, sweep_keys())
+    base.validate_scores(row, split, factor, required)
     require(list(windows(row["boxes"])[0]) == row["target"], f"{prefix}: incorrect GT union")
     require(set(row["predicted"]) == set(PREDICTED), f"{prefix}: incomplete predicted windows")
-    sizes = source_sizes(row["original_size"], row["lr_size"], factor)
-    require(row["sources"] == {k: list(v) for k, v in sizes.items()}, f"{prefix}: incorrect source sizes")
     w, h = row["lr_size"]
     for method, (x, y, r, b) in row["predicted"].items():
         require(0 <= x < r <= 1 and 0 <= y < b <= 1, f"{prefix}: invalid {method} window")
@@ -47,6 +45,13 @@ def validate_row(row, split, factor):
             require(
                 margin == 0 or (margin > 0) == score["correct"], f"{prefix}: inconsistent margin in {key}"
             )
+
+
+def validate_row(row, split, factor):
+    prefix = f"{split} index {row['index']}"
+    validate_predicted(row, split, factor, sweep_keys())
+    sizes = source_sizes(row["original_size"], row["lr_size"], factor)
+    require(row["sources"] == {k: list(v) for k, v in sizes.items()}, f"{prefix}: incorrect source sizes")
     for method in ("gt", *PREDICTED):
         seen = {}
         for level in LEVELS if method in CURVES else ("640", "native"):
