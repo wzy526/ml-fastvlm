@@ -1,4 +1,4 @@
-"""Run the actual cluster wrapper with a local torchrun boundary and tiny reports."""
+"""Exercise the cluster wrapper with stand-ins for the GPU workers."""
 
 import json
 import os
@@ -45,7 +45,14 @@ class LaunchTests(unittest.TestCase):
         cli.write_text("""#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv
-assert args[args.index('--nproc_per_node')+1] == '2'
+if os.path.basename(args[0]) == 'python':
+    if args[1:3] != ['-u', 'scripts/offset_feat_train.py']:
+        os.execv(sys.executable, [sys.executable, *args[1:]])
+    assert os.environ['EVAL_NPROC'] == '1'
+    assert os.environ['CUDA_VISIBLE_DEVICES'] == os.environ['EXPECTED_MASK']
+    assert os.environ['LOCAL_RANK'] == '0' and os.environ['WORLD_SIZE'] == '1'
+else:
+    assert args[args.index('--nproc_per_node')+1] == '2'
 n = int(args[args.index('--held_from_train')+1])
 if os.environ.get("SMOKE") == "1":
     assert args[args.index('--held_eval_n')+1] == '16'
@@ -55,6 +62,8 @@ else:
 is_sa = 'sa1b_hd' in args[args.index('--train_json')+1]
 assert is_sa == ('--intrinsic_pairs' in args)
 if os.environ.get('BROKEN') == 'launch':
+    print('RuntimeError: CUDA capability check failed')
+    print('torchrun traceback\\n' * 40)
     sys.exit(11)
 keys = ['attn3_last', 'attn3_text', 'rel3_last', 'rel3_text', 'sim3', 'sim8', 'centre', 'where_head', 'centernet']
 if os.environ.get('BROKEN') == 'maps':
@@ -67,6 +76,7 @@ with open(args[args.index('--out')+1], 'w') as f:
     json.dump(dict(layers=[3], rows=rows, held=n, where_layer=8, lr_tok=640, pair_candidates=int(is_sa)), f)
 """)
         cli.chmod(0o755)
+        (root / "python").symlink_to(cli)
 
     def launch(self, broken=""):
         return subprocess.run(
@@ -85,6 +95,24 @@ with open(args[args.index('--out')+1], 'w') as f:
         self.assertTrue((self.run_dir / "summary.txt").read_text().count("rel3_text") >= 2)
         self.assertIn("PASS", result.stdout)
         self.assertNotEqual(self.launch().returncode, 0)
+
+    def test_single_rank_uses_python_with_only_the_first_visible_device(self):
+        self.env.update(EVAL_NPROC="1", WORLD_SIZE="8", LOCAL_RANK="3")
+        for run, mask, expected in (("elastic", None, "0"), ("assigned", "5,7", "5")):
+            with self.subTest(run=run):
+                self.env.update(RUN_ID=run, EXPECTED_MASK=expected)
+                if mask is None:
+                    self.env.pop("CUDA_VISIBLE_DEVICES", None)
+                else:
+                    self.env["CUDA_VISIBLE_DEVICES"] = mask
+                result = self.launch()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("PASS smoke", result.stdout)
+
+    def test_reports_initial_error_even_with_a_long_torchrun_tail(self):
+        result = self.launch("launch")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("RuntimeError: CUDA capability check failed", result.stdout)
 
     def test_full_archives_both_splits_without_eval_or_density_dependencies(self):
         self.env["SMOKE"] = "0"

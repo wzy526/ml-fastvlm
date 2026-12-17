@@ -24,6 +24,14 @@ if [[ "$mode" == full ]]; then
 fi
 echo "$mode" > "$dir/mode"
 say "$mode run $dir, $EVAL_NPROC rank(s)"
+if [[ "$EVAL_NPROC" == 1 ]]; then
+    # Elastic vGPU can advertise the whole pool before allocating a single GPU.
+    # Restrict enumeration before importing torch. Respect scheduler masks and UUIDs.
+    visible=${CUDA_VISIBLE_DEVICES-0}
+    visible=${visible%%,*}
+    say "single process: python -u, CUDA_VISIBLE_DEVICES=$visible"
+    launcher=(env "CUDA_VISIBLE_DEVICES=$visible" WORLD_SIZE=1 LOCAL_RANK=0 RANK=0 python -u)
+fi
 for name in sa1b_hd viscot; do
     json=$VC
     fraction=8
@@ -44,13 +52,18 @@ for name in sa1b_hd viscot; do
     echo "$expected" > "$dir/$name.expected"
     log=$dir/$name.log
     say "$name ($expected rows) -> $log"
-    if ! torchrun --nproc_per_node "$EVAL_NPROC" --master_port "$PORT" scripts/offset_feat_train.py \
+    if [[ "$EVAL_NPROC" != 1 ]]; then
+        launcher=(torchrun --nproc_per_node "$EVAL_NPROC" --master_port "$PORT")
+    fi
+    if ! "${launcher[@]}" scripts/offset_feat_train.py \
         --model_path "$M2" --where_head_pt "$W2" --box_head_pt "$WC" --n_win 1 \
         --crop_tok 400 --pe global --dat_alpha 0.8 --dat_ratio 0 --train_json "$json" \
         --image_root "$HOME/sft_data/train_split" --max_train 1 --held_from_train "$held" \
         --steps 0 --cfgs crop --train_cfg crop --cerr_only "${flags[@]}" \
         --out "$dir/$name.json" > "$log" 2>&1; then
         say "FAILED $name, see $log"
+        # torchrun's exit summary can push the worker exception out of the tail.
+        grep -am 1 -E '^[[:alnum:]_.]+(Error|Exception):' "$log" || true
         tail -n 35 "$log"
         exit 1
     fi
