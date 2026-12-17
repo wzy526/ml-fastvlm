@@ -101,6 +101,40 @@ class IntrinsicTests(unittest.TestCase):
         self.assertEqual(probe.select_pair(candidates, 10, 10), (("bird", a), ("car", b)))
         self.assertIsNone(probe.select_pair(candidates, 1, 1))
 
+    def test_normalization_roundoff_does_not_turn_a_tie_into_a_match(self):
+        boxes = ([0, 0, 0.45, 0.45], [0.55, 0.55, 1, 1])
+        m = torch.tensor([[1.0, 1.0], [1.0, 3.0]])
+        # A one-ULP change in scale can happen when normalization sums are
+        # reduced in different orders. Test the rule on a non-control map too.
+        shifted = m * (1 + torch.finfo(torch.float32).eps)
+        expected = {"choice": 0.5, "both": 0.0, "match": 0.5, "peak_both": 0.0}
+        for a, b in [(m, shifted), (shifted, m)]:
+            scores = probe.pair_metrics({"attn": a}, {"attn": b}, boxes)
+            self.assertEqual(scores["attn"], expected)
+
+    def test_weak_real_switch_on_tiny_masses_is_not_a_tie(self):
+        boxes = ([0, 0, 0.45, 0.45], [0.55, 0.55, 1, 1])
+        m = torch.tensor([[1.001e-9, 1.0], [1.0, 1e-9]])
+        s = probe.pair_metrics({"a": m}, {"a": m.flip((0, 1))}, boxes)["a"]
+        self.assertEqual((s["choice"], s["match"], s["both"]), (1.0, 1.0, 1.0))
+
+    def test_static_control_maps_must_be_identical_before_scoring(self):
+        boxes = ([0, 0, 0.45, 0.45], [0.55, 0.55, 1, 1])
+        m = torch.tensor([[1.0, 1.0], [1.0, 3.0]])
+        with self.assertRaisesRegex(ValueError, "centre.*differ"):
+            probe.pair_metrics({"centre": m}, {"centre": m * 2}, boxes)
+
+    def test_odd_grid_centre_is_static_with_multiple_maps(self):
+        h, w = 23, 27
+        y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+        centre = 1 / (1 + (y + 0.5 - h / 2) ** 2 + (x + 0.5 - w / 2) ** 2)
+        boxes = ([0, 0, 0.13, 0.2], [0.53, 0.57, 0.7, 0.75])
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            maps = {f"m{i}": centre.to(device) for i in range(33)}
+            maps["centre"] = centre.to(device)
+            s = probe.pair_metrics(maps, maps, boxes)["centre"]
+            self.assertEqual(s, {"choice": 0.5, "both": 0.0, "match": 0.5, "peak_both": 0.0})
+
     def test_real_qwen_prefill_through_report(self):
         import json
         import sys

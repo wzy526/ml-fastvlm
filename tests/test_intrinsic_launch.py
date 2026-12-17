@@ -27,6 +27,7 @@ class LaunchTests(unittest.TestCase):
             LMMS_EVAL_DIR=str(root / "unused-lmms"),
             SKIP_LOCK="1",
             SMOKE="1",
+            SMOKE_VISCOT_FROM="",
             RUN_ID="trial",
             EVAL_NPROC="2",
         )
@@ -72,8 +73,11 @@ intr = {k:dict(top_in=.25, dist=1., near=.25, found=.3, all=.1, mass=.2) for k i
 rows = [dict(index=i, n=2 if is_sa else 1, intr=intr) for i in range(n)]
 if is_sa and os.environ.get('BROKEN') != 'pairs':
     rows[0]['pair'] = {k:dict(choice=.5, both=0., match=.5, peak_both=0.) for k in keys}
+    if os.environ.get('BROKEN') == 'control':
+        rows[0]['pair']['centre']['match'] = 1.
 with open(args[args.index('--out')+1], 'w') as f:
-    json.dump(dict(layers=[3], rows=rows, held=n, where_layer=8, lr_tok=640, pair_candidates=int(is_sa)), f)
+    json.dump(dict(layers=[3], rows=rows, held=n, where_layer=8, lr_tok=640, pair_candidates=int(is_sa),
+                   neutral="Describe the image.", seed=0), f)
 """)
         cli.chmod(0o755)
         (root / "python").symlink_to(cli)
@@ -113,6 +117,31 @@ with open(args[args.index('--out')+1], 'w') as f:
         result = self.launch("launch")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("RuntimeError: CUDA capability check failed", result.stdout)
+
+    def test_broken_static_control_identifies_row_and_score_and_blocks_archive(self):
+        self.env["SMOKE"] = "0"
+        result = self.launch("control")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sa1b_hd.json", result.stderr)
+        self.assertIn("row 0", result.stderr)
+        self.assertIn("centre.match=1.0", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertFalse((Path(self.env["A"]) / "intrinsic_v2/trial/summary.txt").exists())
+
+    def test_recheck_only_reuses_unpaired_viscot_for_smoke(self):
+        self.assertNotEqual(self.launch("control").returncode, 0)
+        self.env.update(SMOKE_VISCOT_FROM=str(self.run_dir), RUN_ID="recheck")
+        retry = self.launch()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        retry_dir = self.run_dir.parent / "recheck"
+        self.assertTrue((retry_dir / "sa1b_hd.log").exists())
+        self.assertFalse((retry_dir / "viscot.log").exists())
+        self.assertEqual((retry_dir / "viscot.source").read_text().strip(), str(self.run_dir))
+        self.assertIn("PASS smoke", retry.stdout)
+
+        self.env.update(SMOKE="0", RUN_ID="full")
+        self.assertNotEqual(self.launch().returncode, 0)
+        self.assertFalse((self.run_dir.parent / "full/sa1b_hd.log").exists())
 
     def test_full_archives_both_splits_without_eval_or_density_dependencies(self):
         self.env["SMOKE"] = "0"

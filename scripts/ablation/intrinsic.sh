@@ -2,6 +2,8 @@
 # Frozen Qwen3.5-2B, LR 640. Compare the original maps with attention / neutral attention.
 # SA-1B also gets two prompts per eligible image, changing only the named object.
 # SMOKE=1 EVAL_NPROC=1 bash scripts/ablation/intrinsic.sh
+# For a pair-scoring retry only, SMOKE_VISCOT_FROM=<previous smoke directory>
+# explicitly reuses its unpaired VisCoT split. Full runs always require fresh data.
 # EVAL_NPROC=8 bash scripts/ablation/intrinsic.sh
 # python3 scripts/ablation/check_intrinsic.py /tmp/ablation/intrinsic_v2/<run>
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -12,6 +14,15 @@ VC=$OSS_DATA/extra_0916/viscot_bbox.heldout.json
 need "$WC" "$SA" "$VC"
 mode=full
 [[ "${SMOKE:-0}" == 1 ]] && mode=smoke
+reuse=${SMOKE_VISCOT_FROM:-}
+if [[ -n "$reuse" ]]; then
+    [[ "$mode" == smoke ]] || { say "SMOKE_VISCOT_FROM is only valid for smoke"; exit 1; }
+    need "$reuse/mode" "$reuse/viscot.expected" "$reuse/viscot.json"
+    [[ $(cat "$reuse/mode") == smoke && $(cat "$reuse/viscot.expected") == 16 ]] || {
+        say "expected a 16-row smoke run at $reuse"; exit 1
+    }
+    python -c 'import sys; from pathlib import Path; from scripts.ablation.check_intrinsic import validate; validate(Path(sys.argv[1]), 16, False)' "$reuse/viscot.json"
+fi
 run=${RUN_ID:-${mode}_$(date +%Y%m%d_%H%M%S)_$$}
 dir=$L/intrinsic_v2/$run
 mkdir -p "$L/intrinsic_v2"
@@ -33,6 +44,11 @@ if [[ "$EVAL_NPROC" == 1 ]]; then
     launcher=(env "CUDA_VISIBLE_DEVICES=$visible" WORLD_SIZE=1 LOCAL_RANK=0 RANK=0 python -u)
 fi
 for name in sa1b_hd viscot; do
+    if [[ "$name" == viscot && -n "$reuse" ]]; then
+        cp "$reuse/viscot.json" "$reuse/viscot.expected" "$dir/"
+        printf '%s\n' "$reuse" > "$dir/viscot.source"
+        continue
+    fi
     json=$VC
     fraction=8
     flags=(--intrinsic)

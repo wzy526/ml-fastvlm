@@ -86,10 +86,18 @@ def pair_metrics(first, second, boxes):
     choice: mean two-way object accuracy, using per-cell mean to avoid an area bonus.
     both: correct strict preference on BOTH prompts. match: correct two-by-two
     assignment by summed score. peak_both: both top cells overlap their own target.
-    Ties count as half for choice/match, never a successful strict switch.
+    Scores within four float32 epsilons relative to their magnitude count as
+    ties: half credit for choice/match, never a successful strict switch.
     """
     names = list(first)
-    m = torch.stack([torch.stack([maps[name] for name in names]) for maps in (first, second)]).float()
+    # These small maps are scored once per pair. Reduce in float64 on CPU so
+    # CUDA row alignment cannot change the accumulation order across prompts.
+    m = torch.stack([torch.stack([maps[name] for name in names]) for maps in (first, second)])
+    m = m.to(device="cpu", dtype=torch.float64)
+    if "centre" in names:
+        i = names.index("centre")
+        if not torch.equal(m[0, i], m[1, i]):
+            raise ValueError("Static centre maps differ between prompts before normalization")
     h, w = m.shape[-2:]
     masks = _pair_masks(boxes, h, w, m.device)
     if masks is None:
@@ -98,14 +106,20 @@ def pair_metrics(first, second, boxes):
     m = m / m.sum((-2, -1), keepdim=True).clamp_min(1e-12)
     if not torch.isfinite(m).all():
         raise ValueError("Non-finite localization map")
-    diff = m[..., a].mean(-1) - m[..., b].mean(-1)
-    d1, d2 = diff[0], -diff[1]
+    score_a, score_b = m[..., a].mean(-1), m[..., b].mean(-1)
     peak = m.flatten(-2).argmax(-1)
     hits = a.flatten()[peak[0]] & b.flatten()[peak[1]]
 
-    def vote(d):
-        return (d.sign() + 1) / 2
+    def vote(left, right):
+        # Compare original scores, not the sign of a cancellation residual.
+        # No absolute tolerance: low-mass targets can have a real preference.
+        tolerance = 4 * torch.finfo(torch.float32).eps * torch.maximum(left.abs(), right.abs())
+        tie = (left - right).abs() <= tolerance
+        return torch.where(tie, 0.5, (left > right).double())
 
-    values = torch.stack([(vote(d1) + vote(d2)) / 2, (d1 > 0) & (d2 > 0), vote(d1 + d2), hits], -1).tolist()
+    v1 = vote(score_a[0], score_b[0])
+    v2 = vote(score_b[1], score_a[1])
+    match = vote(score_a[0] + score_b[1], score_b[0] + score_a[1])
+    values = torch.stack([(v1 + v2) / 2, (v1 == 1) & (v2 == 1), match, hits], -1).tolist()
     keys = ("choice", "both", "match", "peak_both")
     return {name: dict(zip(keys, v)) for name, v in zip(names, values)}

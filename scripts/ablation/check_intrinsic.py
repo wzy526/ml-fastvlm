@@ -36,11 +36,17 @@ def validate(path, expected, paired):
                     math.isfinite(v) and v >= 0 and (field == "dist" or v <= 1.00001),
                     f"{path}: invalid {name}.{field} = {v}",
                 )
-    for pair in pairs:
-        require(
-            pair["centre"] == {"choice": 0.5, "both": 0.0, "match": 0.5, "peak_both": 0.0},
-            "Static centre failed the same-image negative control",
-        )
+    control = {"choice": 0.5, "both": 0.0, "match": 0.5, "peak_both": 0.0}
+    for row in rows:
+        if not row.get("pair"):
+            continue
+        actual = row["pair"]["centre"]
+        if actual != control:
+            mismatches = ", ".join(
+                f"centre.{k}={actual.get(k)} (expected {control.get(k)})"
+                for k in sorted(set(actual) | set(control)) if actual.get(k) != control.get(k)
+            )
+            raise ValueError(f"{path}: row {row['index']} failed static negative control: {mismatches}")
     return data, names, pairs
 
 
@@ -75,13 +81,17 @@ def main():
     root = args.directory
     mode = (root / "mode").read_text().strip()
     require(mode in ("smoke", "full"), "Invalid run mode")
+    source = root / "viscot.source"
+    if source.is_file():
+        require(mode == "smoke", "Full runs cannot reuse VisCoT")
+        print(f"Reusing unpaired VisCoT from smoke run {source.read_text().strip()}")
     reports = {}
     for name in ("sa1b_hd", "viscot"):
         n = int((root / f"{name}.expected").read_text())
         if mode == "smoke":
             require(n == 16, "Expected 16 rows per smoke split")
         reports[name] = validate(root / f"{name}.json", n, name == "sa1b_hd")
-    for field in ("layers", "where_layer", "lr_tok"):
+    for field in ("layers", "where_layer", "lr_tok", "neutral", "seed"):
         require(reports["sa1b_hd"][0][field] == reports["viscot"][0][field], f"Inconsistent {field}")
     for name, report in reports.items():
         summarize(name, *report)
