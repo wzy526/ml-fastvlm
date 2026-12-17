@@ -455,6 +455,50 @@ def recall_lines(errs):
     return out
 
 
+def map_error(gts, m, gh, gw, k=4):
+    """One location map (gh, gw) vs the GT boxes, in LR cells: its top cell in some box, its distance
+    to the nearest target centre (<= 1 cell counts as near), targets found by its k NMS peaks (a peak
+    in the box or <= 1 cell from its centre), and the map's mass on cells overlapping a GT box."""
+    m = m.detach().float().clamp_min(0)
+    m = m / m.sum().clamp_min(1e-12)
+    cs = [((g[0] + g[2]) / 2, (g[1] + g[3]) / 2) for g in gts]
+    inb = lambda x, y, g: g[0] <= x <= g[2] and g[1] <= y <= g[3]
+    dists = lambda x, y: [math.hypot((x - gx) * gw, (y - gy) * gh) for gx, gy in cs]
+    ty, tx = divmod(int(m.argmax()), gw)
+    ux, uy = (tx + 0.5) / gw, (ty + 0.5) / gh
+    d = min(dists(ux, uy))
+    peaks = [((q + 0.5) / gw, (r + 0.5) / gh) for r, q in nms_peaks(m.clamp_min(1e-12).log(), k, 2, 0.0)]
+    found = [any(inb(px, py, g) or dists(px, py)[i] <= 1 for px, py in peaks) for i, g in enumerate(gts)]
+    ys = torch.arange(gh, device=m.device, dtype=torch.float32)[:, None]
+    xs = torch.arange(gw, device=m.device, dtype=torch.float32)[None, :]
+    hit = torch.zeros(gh, gw, dtype=torch.bool, device=m.device)
+    for g in gts:
+        hit |= (xs + 1 > g[0] * gw) & (xs < g[2] * gw) & (ys + 1 > g[1] * gh) & (ys < g[3] * gh)
+    return dict(top_in=float(any(inb(ux, uy, g) for g in gts)), dist=d, near=float(d <= 1),
+                found=float(np.mean(found)), all=float(all(found)), mass=float(m[hit].sum()))
+
+
+def intrinsic_lines(errs):
+    """map_error per map, all questions / one target / 3+ targets; the trained heads come last."""
+    if not errs or "intr" not in errs[0]:
+        return []
+    out = []
+    names = list(errs[0]["intr"])
+    names = [n for n in names if n not in ("where_head", "centernet")] + \
+        [n for n in ("where_head", "centernet") if n in names]
+    for group, g in (("all", errs), ("1 target", [e for e in errs if e["n"] == 1]),
+                     ("3+ targets", [e for e in errs if e["n"] >= 3])):
+        if not g:
+            continue
+        for name in names:
+            v = lambda key: [e["intr"][name][key] for e in g]
+            out.append(f"{group} n={len(g)} {name}: top cell in box {np.mean(v('top_in')):.3f} "
+                       f"near (<=1 cell) {np.mean(v('near')):.3f} dist med {np.median(v('dist')):.2f}; "
+                       f"4 peaks: targets found {np.mean(v('found')):.3f} all {np.mean(v('all')):.3f}; "
+                       f"mass on GT cells {np.mean(v('mass')):.3f}")
+    return out
+
+
 def _flat(errs, key):
     out = []
     for e in errs:
@@ -534,6 +578,10 @@ def main():
     ap.add_argument("--box_head_pt", default="",
                     help="5-output CenterNet where-head: held-out eval also prints its centre / box / window "
                          "error vs GT (diagnostic only, windows still come from --where_head_pt)")
+    ap.add_argument("--intrinsic", action="store_true",
+                    help="with --cerr_only: also score untrained location maps read from the LM itself "
+                         "(attention of the text to the image in each full-attention layer, hidden-state "
+                         "similarity), next to the trained where-head / CenterNet head")
     ap.add_argument("--cerr_only", action="store_true",
                     help="held-out eval prints centre / recall / margin only: skip the window ViT and the answer loss")
     ap.add_argument("--train_json", default=None)
@@ -721,6 +769,56 @@ def main():
         box_head.load_state_dict(bsd)
         box_head.float().to(dev).eval().requires_grad_(False)
         box_scale = float(bmeta.get("size_scale", 1.0))
+    attn_layers, cap = [], {}
+    if args.intrinsic:
+        if backbone.family != "qwen3_5":
+            raise SystemExit("--intrinsic reads Qwen3.5's gated full attention")
+        for i, layer in enumerate(backbone.language_model.layers):
+            if getattr(layer, "layer_type", "") != "full_attention":
+                continue
+
+            def grab(mod, a, kw, i=i):
+                if cap.get("on"):
+                    cap[i] = (a[0] if a else kw["hidden_states"],
+                              kw["position_embeddings"] if "position_embeddings" in kw else a[1])
+            layer.self_attn.register_forward_pre_hook(grab, with_kwargs=True)
+            attn_layers.append(i)
+        say(f"[oft] intrinsic maps from the full-attention layers {attn_layers}")
+
+    def intrinsic_maps(out, ids, is_img, gh, gw):
+        """Untrained location maps over the LR cells, each (gh, gw), non-negative.
+        attn<i>_last / attn<i>_text: layer i's softmax attention from the prompt's last token (the end
+        of WHERE_HINT) / from every text token after the image, mass on each image token, mean over
+        heads (recomputed from the layer's own q / k, as its forward does). sim<i>: cosine of the mean
+        text hidden state with each cell's, input of layer i (shifted to >= 0). centre: the image
+        centre, a prior baseline."""
+        from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb
+        img = torch.nonzero(is_img).flatten()
+        txt = torch.arange(int(img[-1]) + 1, ids.shape[0], device=ids.device)
+        maps = {}
+        for i in attn_layers:
+            h, (cos, sin) = cap[i]
+            a = backbone.language_model.layers[i].self_attn
+            hd, N = a.head_dim, h.shape[1]
+            qs = a.q_norm(a.q_proj(h).view(1, N, -1, hd * 2)[..., :hd]).transpose(1, 2)
+            ks = a.k_norm(a.k_proj(h).view(1, N, -1, hd)).transpose(1, 2)
+            qs, ks = apply_rotary_pos_emb(qs, ks, cos, sin)
+            ks = ks.repeat_interleave(qs.shape[1] // ks.shape[1], dim=1)
+            s = (qs[:, :, txt].float() @ ks.float().transpose(-1, -2)) * getattr(a, "scaling", hd ** -0.5)
+            s = s.masked_fill(torch.arange(N, device=s.device)[None, None, None] > txt[None, None, :, None],
+                              float("-inf"))
+            p = torch.softmax(s, -1)[..., img]
+            maps[f"attn{i}_last"] = p[0, :, -1].mean(0).reshape(gh, gw)
+            maps[f"attn{i}_text"] = p[0].mean((0, 1)).reshape(gh, gw)
+        for i in sorted(set(attn_layers) | {args.where_layer}):
+            hs_ = out.hidden_states[i][0].float()
+            c = F.cosine_similarity(hs_[img], hs_[txt].mean(0, keepdim=True), dim=-1)
+            maps[f"sim{i}"] = (c - c.min()).reshape(gh, gw)
+        yy, xx = torch.meshgrid(torch.arange(gh, device=ids.device), torch.arange(gw, device=ids.device),
+                                indexing="ij")
+        maps["centre"] = 1.0 / (1.0 + (yy + 0.5 - gh / 2) ** 2 + (xx + 0.5 - gw / 2) ** 2)
+        return maps
+
     processor = AutoProcessor.from_pretrained(args.model_path, min_pixels=factor ** 2, max_pixels=args.lr_tok * factor ** 2)
     hr_processor = AutoProcessor.from_pretrained(args.model_path, min_pixels=factor ** 2, max_pixels=100_000_000)
     tok = hr_processor.tokenizer
@@ -1005,10 +1103,12 @@ def main():
         inp = {k: v.to(dev) for k, v in inp.items() if torch.is_tensor(v)}
         inp["pixel_values"] = inp["pixel_values"].to(dtype)
         set_lora(False)                       # the where-head was trained on the stock LM's layer 8
+        cap["on"] = bool(attn_layers) and args.cerr_only
         try:
             out = backbone.forward(**inp, output_hidden_states=True, return_dict=True, use_cache=False)
         finally:
             set_lora(True)
+            cap["on"] = False
         ids = inp["input_ids"][0]
         is_img = ids == image_id
         gh_l, gw_l = int(thw[1]) // ms, int(thw[2]) // ms
@@ -1024,8 +1124,16 @@ def main():
             if row_box is None:
                 return None
             gts = [row_box] if args.composite else (row.get("boxes") or [row_box])
-            return {"cerr": centre_error(gts, logits, bout, gh_l, gw_l,
-                                         min(args.crop_tok * factor ** 2 / float(W * H), 1.0), size_scale=box_scale)}
+            e = centre_error(gts, logits, bout, gh_l, gw_l,
+                             min(args.crop_tok * factor ** 2 / float(W * H), 1.0), size_scale=box_scale)
+            if args.intrinsic:
+                maps = intrinsic_maps(out, ids, is_img, gh_l, gw_l)
+                cap.clear()
+                maps["where_head"] = torch.softmax(logits.float().reshape(-1), 0).reshape(gh_l, gw_l)
+                if bout is not None:
+                    maps["centernet"] = torch.softmax(bout[..., 0].float().reshape(-1), 0).reshape(gh_l, gw_l)
+                e["intr"] = {k: map_error(gts, v, gh_l, gw_l) for k, v in maps.items()}
+            return {"cerr": e}
         hd_w, hd_h = dat_mod._where_hd_size(image, thw, 3, 5017600, patch_size=ps, merge_size=ms)
         full = None
         if need_hr and args.hr_source == "full":
@@ -1437,6 +1545,8 @@ def main():
                 say(f"[oft] recall {line}")
             for line in margin_lines(cerrs):
                 say(f"[oft] margin {line}")
+            for line in intrinsic_lines(cerrs):
+                say(f"[oft] intrinsic {line}")
         if args.cerr_only:
             return 0.0
         n = max(float(acc[0]), 1.0)
