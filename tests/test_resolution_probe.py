@@ -2,7 +2,7 @@
 
 import json
 import random
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -37,6 +37,13 @@ def test_wrong_window_uses_individual_targets_and_never_falls_back_to_overlap():
     assert "HR-Wrong" not in make_views(im, im, target, wrong, 28)
     with pytest.raises(ValueError):
         windows([(0.4, 0, 0.3, 1)])
+
+
+def test_clips_partial_detector_boxes_without_moving_the_other_edges():
+    assert windows([(-0.001, 0.4, 0.2, 1.001)]) == windows([(0, 0.4, 0.2, 1)])
+    for bad in [(-0.2, 0, -0.1, 0.5), (0, 0, float("inf"), 1), (float("nan"), 0, 1, 1)]:
+        with pytest.raises(ValueError):
+            windows([bad])
 
 
 def test_fractional_crop_same_field_of_view_and_full_frame_identity():
@@ -74,8 +81,6 @@ def test_e1_order_filtering_and_option_count(tmp_path):
 
 
 def test_choice_uses_only_listed_options_at_first_position():
-    from unittest.mock import Mock
-
     tok = Mock()
     tok.encode.side_effect = lambda x, **kw: [{"A": 1, "B": 2, "C": 3}[x]]
     choices = probe.option_ids(tok, "What?\n(A) cat\n(B) dog", "B")
@@ -86,6 +91,17 @@ def test_choice_uses_only_listed_options_at_first_position():
     assert score["ce"] == pytest.approx(-logits.log_softmax(-1)[0, 2].item())
     with pytest.raises(ValueError):
         probe.option_ids(tok, "What?\n(A) cat\n(B) dog", "C")
+
+
+def test_oversized_lr_grid_fails_before_inference(tmp_path):
+    path = tmp_path / "sample.png"
+    Image.new("RGB", (100, 100)).save(path)
+    backbone = Mock(merge_size=2, patch_size=16)
+    processor = Mock()
+    processor.image_processor.return_value = {"image_grid_thw": torch.tensor([[1, 52, 52]])}
+    with pytest.raises(ValueError, match="LR grid"):
+        probe.evaluate(backbone, processor, {"path": path}, "viscot")
+    backbone.visual_tokens.assert_not_called()
 
 
 def test_real_qwen_matched_positions_and_answer_only_ce(tmp_path):

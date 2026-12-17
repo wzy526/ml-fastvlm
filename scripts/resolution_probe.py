@@ -79,12 +79,15 @@ def evaluate(backbone, processor, row, split, grid=GRID):
         original = src.convert("RGB")
     ip = processor.image_processor
     thw = ip(images=[original], return_tensors="pt")["image_grid_thw"][0]
-    _, h, w = thw.tolist()
+    frames, h, w = thw.tolist()
+    merge = backbone.merge_size
+    lr_tokens = h * w // merge**2
+    if frames != 1 or h % merge or w % merge or not 0 < lr_tokens <= LR_BUDGET:
+        raise ValueError(f"Unexpected LR grid {thw.tolist()} for the {LR_BUDGET}-token budget")
     lr = original.resize((w * backbone.patch_size, h * backbone.patch_size), Image.BICUBIC)
     target, wrong = windows(row["boxes"])
     views = make_views(lr, original, target, wrong, grid * backbone.factor)
-    lr_tokens = h * w // backbone.merge_size**2
-    grid_thw = [1, grid * backbone.merge_size, grid * backbone.merge_size]
+    grid_thw = [1, grid * merge, grid * merge]
     question, answer = row["q"], row["a"]
     labels = torch.tensor(tok.encode(answer, add_special_tokens=False), device=device, dtype=torch.long)
     if not labels.numel() or tok.eos_token_id in labels.tolist():

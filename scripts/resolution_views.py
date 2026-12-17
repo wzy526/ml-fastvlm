@@ -13,7 +13,12 @@ CONDITIONS = ("LR-only", "LR-Global", "LR-Crop", "HR-Global", "HR-Crop", "HR-Wro
 
 def windows(boxes):
     """Tight union, plus a same-size window disjoint from every annotated box if feasible."""
-    if not boxes or not all(0 <= x < r <= 1 and 0 <= y < b <= 1 for x, y, r, b in boxes):
+    # E1 can retain detector boxes that extend past the frame. Keep the
+    # original annotations in the report and use only visible geometry here.
+    if not boxes or not all(len(box) == 4 and all(map(math.isfinite, box)) for box in boxes):
+        raise ValueError(f"Invalid normalized target boxes: {boxes}")
+    boxes = [(max(0, x), max(0, y), min(1, r), min(1, b)) for x, y, r, b in boxes]
+    if not all(x < r and y < b for x, y, r, b in boxes):
         raise ValueError(f"Invalid normalized target boxes: {boxes}")
     left, top, right, bottom = zip(*boxes)
     x0, y0, x1, y1 = min(left), min(top), max(right), max(bottom)

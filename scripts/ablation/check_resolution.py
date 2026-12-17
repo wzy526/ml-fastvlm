@@ -154,9 +154,11 @@ def summarize(split, rows):
     mc = split == "sa1b_hd"
     native = [r for r in rows if all(x > y for x, y in zip(r["original_size"], r["lr_size"]))]
     eligible = sum(r["wrong"] is not None for r in rows)
+    clipped = sum(any(v < 0 or v > 1 for box in r["boxes"] for v in box) for r in rows)
     print(
         f"\n{split}  n={len(rows)}  images={len({r['image'] for r in rows})}  "
-        f"original larger on both axes={len(native)}  wrong windows={eligible}/{len(rows)}"
+        f"original larger on both axes={len(native)}  wrong windows={eligible}/{len(rows)}  "
+        f"rows with clipped boxes={clipped}"
     )
     for name in CONDITIONS:
         scores = [r["scores"][name] for r in rows if name in r["scores"]]
