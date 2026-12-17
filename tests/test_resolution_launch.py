@@ -230,6 +230,7 @@ for rank in range(world):
     assert f"PASS {mode}" in result.stdout
     if e3:
         assert all(x in result.stdout for x in ("3A", "3B", "cn_union", "fixed=", "broken=", "strict"))
+        assert "centernet vs rel11" in result.stdout
     else:
         assert "detail_minus_global" in result.stdout
     archive = tmp_path / f"archive/{experiment}_v1/trial"

@@ -136,6 +136,9 @@ def summarize(split, rows):
                 gap += "  MC pp " + estimate(detail_gap(rows, method, "correct"))
             print("    GT detail minus predicted detail", gap)
             print(f"    target centre coverage={mean(coverage(r, method) for r in rows):.1%}")
+    print("  Matched peak windows, native pixels (positive favours first method)")
+    for a, b in (("centernet", "where"), ("centernet", "rel11"), ("where", "rel11")):
+        print(f"    {a} vs {b}", paired(rows, b + "-native", a + "-native", mc))
     if mc:
         kinds = sorted({r["qtype"] for r in rows})
         groups = [(q, [r for r in rows if r["qtype"] == q]) for q in kinds]

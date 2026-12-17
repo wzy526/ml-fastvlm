@@ -88,6 +88,10 @@ def test_real_qwen_locators_and_resolution_sweep(tmp_path):
         torch.save(head.state_dict(), tmp_path / name)
         (tmp_path / (name + ".json")).write_text(json.dumps({"d": 16, "layers": 1, "heads": 2}))
     loc = Locators(backbone, processor, tmp_path / "where", tmp_path / "cn", where_layer=1, rel_layer=1)
+    for mismatch in ({"loss": "fcos"}, {"size_scale": 1}):
+        (tmp_path / "cn.json").write_text(json.dumps({"d": 16, "layers": 1, "heads": 2, **mismatch}))
+        with pytest.raises(ValueError, match="CenterNet"):
+            Locators(backbone, processor, tmp_path / "where", tmp_path / "cn", where_layer=1, rel_layer=1)
     path = tmp_path / "test.png"
     Image.fromarray(np.random.default_rng(0).integers(0, 255, (280, 420, 3), dtype=np.uint8)).save(path)
     row = {"path": str(path), "q": "What color", "a": "red color", "boxes": [[0.3, 0.1, 0.7, 0.5]]}

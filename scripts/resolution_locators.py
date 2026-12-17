@@ -54,6 +54,12 @@ class Locators:
 
         def frozen(path, outputs):
             state, meta = load_head(path, backbone, kind="where", where_layer=where_layer)
+            # The E1 HD head regresses 2x object sizes. Use these directly as
+            # windows. FCOS and peak-window weights also have five channels.
+            if outputs == 5 and (
+                meta.get("loss", "sm_centernet") != "sm_centernet" or meta.get("size_scale", 2) != 2
+            ):
+                raise ValueError(f"{path}: expected E1 HD CenterNet with sm_centernet and size_scale=2")
             hidden = backbone.hidden_size
             head = _WhereXAttnHead(
                 hidden,
