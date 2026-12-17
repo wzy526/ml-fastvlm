@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import resolution_views as views
 from scripts.ablation import check_resolution as check
 from scripts.resolution_views import CONDITIONS, SAMPLES, SPLITS
 
@@ -103,15 +104,70 @@ def test_reject_broken_runs(tmp_path, bad):
         check.validate(tmp_path)
 
 
+def sweep_shard(mode, rank, world):
+    data = shard(mode, rank, world)
+    data["locators"] = ["where", "cn"]
+    for split, rows in data["splits"].items():
+        for row in rows:
+            del row["wrong"]
+            row["predicted"] = {m: [0, 0, 8 / 20, 8 / 30] for m in views.PREDICTED}
+            row["predicted"]["cn_union"] = [0.1, 0.1, 0.5, 0.5]
+            row["sources"] = views.source_sizes(row["original_size"], row["lr_size"], 32)
+            row["scores"] = {}
+            for key in views.sweep_keys():
+                good = key.endswith(("-native", "-2560"))
+                score = {"ce": 1 if good else 2}
+                if split == "sa1b_hd":
+                    score.update(correct=good, margin=1 if good else -1, option_ce=0.3 if good else 1.3)
+                row["scores"][key] = score
+    return data
+
+
+@pytest.mark.parametrize("bad", ["source", "method", "level", "peak", "margin", "capped", "rank"])
+def test_reject_broken_sweep(tmp_path, bad):
+    from scripts.ablation import check_resolution3 as check3
+
+    (tmp_path / "mode").write_text("smoke")
+    (tmp_path / "world").write_text("2")
+    data = sweep_shard("smoke", 0, 2)
+    row = data["splits"]["sa1b_hd"][0]
+    if bad == "source":
+        row["sources"]["640"] = [640, 640]
+    elif bad == "method":
+        del row["predicted"]["where"]
+    elif bad == "level":
+        del row["scores"]["cn_union-1280"]
+    elif bad == "peak":
+        row["predicted"]["rel11"] = [0, 0, 1, 1]
+    elif bad == "margin":
+        row["scores"]["gt-native"]["margin"] = float("nan")
+    elif bad == "capped":
+        row["scores"]["gt-2560"]["ce"] += 1
+    elif bad == "rank":
+        data["locators"][0] = "other"
+    (tmp_path / "rank-0.json").write_text(json.dumps(data))
+    (tmp_path / "rank-1.json").write_text(json.dumps(sweep_shard("smoke", 1, 2)))
+    with pytest.raises(ValueError):
+        check3.validate(tmp_path)
+
+
+@pytest.mark.parametrize("experiment", ["resolution", "resolution3"])
 @pytest.mark.parametrize(("world", "mode"), [(1, "smoke"), (3, "full")])
-def test_resolution_launch(tmp_path, world, mode):
-    # No where-head, density checkpoint or eval repository required.
+def test_resolution_launch(tmp_path, world, mode, experiment):
+    # Neither probe requires a density checkpoint or eval repository.
     for name in ("checkpoint-1000", "extra_0916/viscot_bbox.heldout.json", "data/sa1b_hd_qa_eval.json"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
+    e3 = experiment == "resolution3"
+    if e3:
+        for name in ("loc/where_lm8_ce20.pt", "archive/heads/where_lm8_smcn_hd.pt"):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+    make = sweep_shard if e3 else shard
     for rank in range(world):
-        (tmp_path / f"stub-{rank}").write_text(json.dumps(shard(mode, rank, world)))
+        (tmp_path / f"stub-{rank}").write_text(json.dumps(make(mode, rank, world)))
     stub = tmp_path / "torchrun"
     stub.write_text("""#!/usr/bin/env python3
 import os, sys, shutil
@@ -127,6 +183,10 @@ else:
     world = int(args[args.index("--nproc_per_node")+1])
     assert world == 3 and "scripts/resolution_probe.py" in args
 out = Path(args[args.index("--out")+1])
+assert ("--locators" in args) == ("resolution3_v1" in out.parts)
+if "--locators" in args:
+    i = args.index("--locators")
+    assert [Path(x).name for x in args[i+1:i+3]] == ["where_lm8_ce20.pt", "where_lm8_smcn_hd.pt"]
 assert args[args.index("--mode")+1] == ("smoke" if world == 1 else "full")
 if os.environ.get("BROKEN"):
     print("RuntimeError: simulated worker failure")
@@ -156,7 +216,7 @@ for rank in range(world):
 
     def launch(**kw):
         return subprocess.run(
-            ["bash", "scripts/ablation/resolution.sh"],
+            ["bash", f"scripts/ablation/{experiment}.sh"],
             env=dict(env, **kw),
             cwd=ROOT,
             text=True,
@@ -167,8 +227,12 @@ for rank in range(world):
 
     result = launch()
     assert result.returncode == 0, result.stdout + result.stderr
-    assert f"PASS {mode}" in result.stdout and "detail_minus_global" in result.stdout
-    archive = tmp_path / "archive/resolution_v1/trial"
+    assert f"PASS {mode}" in result.stdout
+    if e3:
+        assert all(x in result.stdout for x in ("3A", "3B", "cn_union", "fixed=", "broken=", "strict"))
+    else:
+        assert "detail_minus_global" in result.stdout
+    archive = tmp_path / f"archive/{experiment}_v1/trial"
     assert (archive / "summary.txt").exists() == (mode == "full")
     assert launch().returncode != 0
     if mode == "full":

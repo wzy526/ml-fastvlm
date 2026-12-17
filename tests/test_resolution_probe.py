@@ -104,7 +104,7 @@ def test_oversized_lr_grid_fails_before_inference(tmp_path):
     backbone.visual_tokens.assert_not_called()
 
 
-def test_real_qwen_matched_positions_and_answer_only_ce(tmp_path):
+def tiny_backbone(tmp_path):
     from test_ldat_pipeline import save_tiny_model
     from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
@@ -145,6 +145,11 @@ def test_real_qwen_matched_positions_and_answer_only_ce(tmp_path):
         vision_end_token_id=119,
     )
     backbone = VLMBackbone(Qwen3_5ForConditionalGeneration(config).eval(), "qwen3_5")
+    return backbone, processor
+
+
+def test_real_qwen_matched_positions_and_answer_only_ce(tmp_path):
+    backbone, processor = tiny_backbone(tmp_path)
     path = tmp_path / "sample.png"
     Image.fromarray(np.random.default_rng(4).integers(0, 255, (56, 84, 3), dtype=np.uint8)).save(path)
     row = {"path": str(path), "q": "What color", "a": "red color", "boxes": [[0.1, 0.1, 0.4, 0.4]]}

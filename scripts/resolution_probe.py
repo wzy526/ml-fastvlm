@@ -1,4 +1,4 @@
-"""Experiment 2. Does reading original pixels help at fixed oracle geometry and cost?
+"""Experiments 2 and 3. Does reading original pixels help at fixed geometry and cost?
 
 One unpadded prefill per condition. All two-image inputs share a single prompt,
 native M-RoPE grid and LR embedding. Only the second visual token block changes.
@@ -8,6 +8,7 @@ HR means pixels from the original file, which may itself be low-resolution.
 The single-image reference has no hint or repeated question. Its comparison
 with a two-image prompt includes the effect of extra tokens and instructions.
 Boxes choose the oracle view offline. No coordinates enter the prompt.
+--locators adds E3 predicted crops and a source-resolution sweep in place of E2 controls.
 """
 
 import argparse
@@ -31,6 +32,7 @@ from scripts.resolution_views import (
     SAMPLES,
     SPLITS,
     make_views,
+    score_sweep,
     windows,
 )
 
@@ -64,13 +66,17 @@ def answer_score(logits, labels, choices):
         raise ValueError("Expected exactly one prediction per answer token")
     score = {"ce": F.cross_entropy(logits.float(), labels).item()}
     if choices is not None:
-        pred = choices[logits[0, choices].argmax().item()]
-        score["correct"] = pred == labels[0].item()
+        options = logits[0, choices].float()
+        gt = choices.index(labels[0].item())
+        others = torch.cat((options[:gt], options[gt + 1 :]))
+        score["correct"] = options.argmax().item() == gt
+        score["option_ce"] = -options.log_softmax(-1)[gt].item()
+        score["margin"] = (options[gt] - others.max()).item()
     return score
 
 
 @torch.inference_mode()
-def evaluate(backbone, processor, row, split, grid=GRID):
+def evaluate(backbone, processor, row, split, grid=GRID, locators=None):
     from llava.model.where_dat import WHERE_HINT
 
     model, tok = backbone.model, processor.tokenizer
@@ -85,8 +91,9 @@ def evaluate(backbone, processor, row, split, grid=GRID):
     if frames != 1 or h % merge or w % merge or not 0 < lr_tokens <= LR_BUDGET:
         raise ValueError(f"Unexpected LR grid {thw.tolist()} for the {LR_BUDGET}-token budget")
     lr = original.resize((w * backbone.patch_size, h * backbone.patch_size), Image.BICUBIC)
+    predicted = locators(lr, row["q"]) if locators is not None else None
     target, wrong = windows(row["boxes"])
-    views = make_views(lr, original, target, wrong, grid * backbone.factor)
+    side = grid * backbone.factor
     grid_thw = [1, grid * merge, grid * merge]
     question, answer = row["q"], row["a"]
     labels = torch.tensor(tok.encode(answer, add_special_tokens=False), device=device, dtype=torch.long)
@@ -149,14 +156,25 @@ def evaluate(backbone, processor, row, split, grid=GRID):
         return answer_score(out.logits[0], labels, choices)
 
     scores = {"LR-only": score(single)}
-    paired = prompt(views["LR-Global"])
-    scores.update({name: score(paired, view) for name, view in views.items()})
+    if locators is None:
+        views = make_views(lr, original, target, wrong, side)
+        paired = prompt(views["LR-Global"])
+        scores.update({name: score(paired, view) for name, view in views.items()})
+        geometry = {"wrong": wrong}
+    else:
+        # Only grid geometry is used from the placeholder. score() replaces every image slot.
+        paired = prompt(Image.new("RGB", (side, side)))
+        sweep, sizes = score_sweep(
+            lr, original, backbone.factor, side, target, predicted, lambda view: score(paired, view)
+        )
+        scores.update(sweep)
+        geometry = {"predicted": predicted, "sources": sizes}
     return {
         "image": hashlib.sha256(os.path.normpath(row["path"]).encode()).hexdigest(),
         "qtype": row.get("qtype") or "other",
         "boxes": row["boxes"],
         "target": target,
-        "wrong": wrong,
+        **geometry,
         "original_size": original.size,
         "lr_size": lr.size,
         "lr_tokens": lr_tokens,
@@ -173,6 +191,7 @@ def main():
     for key in ("model", "image_root", "out", *SPLITS):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--mode", choices=SAMPLES, required=True)
+    parser.add_argument("--locators", nargs=2, metavar=("WHERE", "CENTERNET"))
     args = parser.parse_args()
     rank, world, local = (
         int(os.environ.get(key, default))
@@ -185,6 +204,11 @@ def main():
     backbone.model.requires_grad_(False)
     area = backbone.factor**2
     processor = AutoProcessor.from_pretrained(str(args.model), min_pixels=area, max_pixels=LR_BUDGET * area)
+    locators = None
+    if args.locators:
+        from scripts.resolution_locators import Locators
+
+        locators = Locators(backbone, processor, *args.locators)
     report = {
         "mode": args.mode,
         "model": str(args.model),
@@ -196,12 +220,16 @@ def main():
         "grid": GRID,
         "splits": {},
     }
+    if locators is not None:
+        report["locators"] = args.locators
     for split in SPLITS:
         data = held_rows(getattr(args, split), str(args.image_root), split, SAMPLES[args.mode])
         records = []
         for i in range(rank, len(data), world):
             try:
-                records.append(dict(index=i, **evaluate(backbone, processor, data[i], split)))
+                records.append(
+                    dict(index=i, **evaluate(backbone, processor, data[i], split, locators=locators))
+                )
             except Exception as exc:
                 raise RuntimeError(f"{split} index={i}, rank={rank}: {exc}") from exc
             if len(records) == 1 or len(records) % 10 == 0 or i + world >= len(data):

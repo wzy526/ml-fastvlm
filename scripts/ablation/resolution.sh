@@ -8,16 +8,24 @@ set -e
 sa=$X/data/sa1b_hd_qa_eval.json
 vc=$OSS_DATA/extra_0916/viscot_bbox.heldout.json
 need "$sa" "$vc"
+probe=resolution
+flags=(--model "$M2")
+if [[ "$NAME" == resolution3 ]]; then
+    probe=resolution3
+    cn=$A/heads/where_lm8_smcn_hd.pt
+    need "$W2" "$cn"
+    flags+=(--locators "$W2" "$cn")
+fi
 mode=full
 [[ "${SMOKE:-0}" == 1 ]] && mode=smoke
 [[ "$EVAL_NPROC" =~ ^[1-9][0-9]*$ ]] || { say "invalid EVAL_NPROC"; exit 1; }
 run=${RUN_ID:-${mode}_$(date +%Y%m%d_%H%M%S)_$$}
-dir=$L/resolution_v1/$run
-mkdir -p "$L/resolution_v1"
+dir=$L/${probe}_v1/$run
+mkdir -p "$L/${probe}_v1"
 mkdir "$dir" || { say "choose a fresh RUN_ID (already exists: $dir)"; exit 1; }
 if [[ "$mode" == full ]]; then
-    archive=$A/resolution_v1/$run
-    mkdir -p "$A/resolution_v1"
+    archive=$A/${probe}_v1/$run
+    mkdir -p "$A/${probe}_v1"
     mkdir "$archive" || { say "cannot reserve $archive, choose a fresh RUN_ID"; exit 1; }
 fi
 echo "$mode" > "$dir/mode"
@@ -31,14 +39,14 @@ if [[ "$EVAL_NPROC" == 1 ]]; then
 else
     launcher=(torchrun --nproc_per_node "$EVAL_NPROC" --master_port "$PORT")
 fi
-if ! "${launcher[@]}" scripts/resolution_probe.py --model "$M2" --mode "$mode" \
+if ! "${launcher[@]}" scripts/resolution_probe.py "${flags[@]}" --mode "$mode" \
     --image_root "$HOME/sft_data/train_split" --sa1b_hd "$sa" --viscot "$vc" --out "$dir" > "$log" 2>&1; then
     say "FAILED, see $log"
     grep -am 1 -E '^[[:alnum:]_.]+(Error|Exception):' "$log" || true
     tail -n 35 "$log"
     exit 1
 fi
-python scripts/ablation/check_resolution.py "$dir" | tee "$dir/summary.txt"
+python "scripts/ablation/check_${probe}.py" "$dir" | tee "$dir/summary.txt"
 if [[ "$mode" == full ]]; then
     cp "$dir"/{mode,world,rank-*.json,summary.txt} "$archive/"
     say "archived $archive"

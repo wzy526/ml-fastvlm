@@ -1,5 +1,6 @@
 """Geometry shared by the resolution probe and its offline acceptance check."""
 
+import itertools
 import math
 
 from PIL import Image
@@ -36,23 +37,85 @@ def windows(boxes):
     return (x0, y0, x1, y1), wrong
 
 
+def render(image, window, side):
+    x0, y0, x1, y1 = window
+    edges = (x0 * image.width, y0 * image.height, x1 * image.width, y1 * image.height)
+    # Restrict the bicubic filter support to pixels intersecting the window.
+    l, t, r, b = math.floor(edges[0]), math.floor(edges[1]), math.ceil(edges[2]), math.ceil(edges[3])
+    patch = image.crop((l, t, r, b))
+    return patch.resize(
+        (side, side), Image.BICUBIC, box=(edges[0] - l, edges[1] - t, edges[2] - l, edges[3] - t)
+    )
+
+
 def make_views(lr, original, target, wrong, side):
     """Same fractional edges on the two rasters, with no integer snapping of tiny boxes."""
-
-    def render(image, window):
-        x0, y0, x1, y1 = window
-        edges = (x0 * image.width, y0 * image.height, x1 * image.width, y1 * image.height)
-        # Restrict the bicubic filter support to pixels intersecting the window.
-        l, t, r, b = math.floor(edges[0]), math.floor(edges[1]), math.ceil(edges[2]), math.ceil(edges[3])
-        patch = image.crop((l, t, r, b))
-        return patch.resize(
-            (side, side), Image.BICUBIC, box=(edges[0] - l, edges[1] - t, edges[2] - l, edges[3] - t)
-        )
 
     views = {}
     for name, source in (("LR", lr), ("HR", original)):
         views[name + "-Global"] = source.resize((side, side), Image.BICUBIC)
-        views[name + "-Crop"] = render(source, target)
+        views[name + "-Crop"] = render(source, target, side)
     if wrong is not None:
-        views["HR-Wrong"] = render(original, wrong)
+        views["HR-Wrong"] = render(original, wrong, side)
     return views
+
+
+# E3A fixes the field of view for peak comparisons. E3B also sweeps the
+# learned CenterNet union (the primary predicted region) and the E2 oracle.
+PREDICTED = ("where", "centernet", "rel11", "cn_union")
+CURVES = ("gt", "cn_union")
+LEVELS = ("160", "320", "640", "1280", "2560", "native")
+PEAK_CELLS = 8
+UNION_K = 4
+UNION_TAU = 0.25
+
+
+def sweep_keys():
+    return ["LR-only"] + [
+        f"{method}-{level}"
+        for method in ("gt", *PREDICTED)
+        for level in (LEVELS if method in CURVES else ("640", "native"))
+    ]
+
+
+def source_sizes(original, lr, factor):
+    """Pixel budgets of the *source* raster. The LM never receives these full rasters."""
+    w, h = original
+    sizes = {}
+    for level in LEVELS:
+        if level == "640":
+            # The actual E2 raster includes processor rounding and may even
+            # exceed the original on one axis. Keep this anchor verbatim.
+            sizes[level] = tuple(lr)
+        elif level == "native" or int(level) * factor**2 >= w * h:
+            sizes[level] = tuple(original)
+        else:
+            scale = math.sqrt(int(level) * factor**2 / (w * h))
+            sizes[level] = (max(1, round(w * scale)), max(1, round(h * scale)))
+    return sizes
+
+
+def strict_ladder(sizes):
+    """Common cohort with every resolution step increasing on both axes."""
+    return all(all(x < y for x, y in zip(sizes[a], sizes[b])) for a, b in itertools.pairwise(LEVELS))
+
+
+def score_sweep(lr, original, factor, side, target, predicted, score):
+    """Resample directly from native for every level. Reuse exact duplicates at the native cap."""
+    sizes = source_sizes(original.size, lr.size, factor)
+    results, cache = {}, {}
+    for level, size in sizes.items():
+        if level == "640":
+            source = lr
+        elif size == original.size:
+            source = original
+        else:
+            source = original.resize(size, Image.BICUBIC)
+        for method, region in {"gt": target, **predicted}.items():
+            if method not in CURVES and level not in ("640", "native"):
+                continue
+            key = size, tuple(region)
+            if key not in cache:
+                cache[key] = score(render(source, region, side))
+            results[f"{method}-{level}"] = cache[key]
+    return results, sizes

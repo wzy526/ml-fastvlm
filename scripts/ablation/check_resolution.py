@@ -44,6 +44,11 @@ def validate_row(row, split, factor):
         f"{prefix}: unexpected target or wrong-window geometry",
     )
     required = CONDITIONS if wrong else CONDITIONS[:-1]
+    validate_scores(row, split, factor, required)
+
+
+def validate_scores(row, split, factor, required):
+    prefix = f"{split} index {row['index']}"
     require(set(row["scores"]) == set(required), f"{prefix}: missing or unexpected views")
     w, h = row["lr_size"]
     require(
@@ -72,7 +77,7 @@ def validate_row(row, split, factor):
             require("correct" not in values, f"{prefix}: VisCoT does not have letter accuracy")
 
 
-def validate(root):
+def validate(root, *, row_check=validate_row, predicted=False):
     mode = (root / "mode").read_text().strip()
     world = int((root / "world").read_text())
     require(mode in SAMPLES and world > 0, "Invalid run mode or world size")
@@ -93,7 +98,12 @@ def validate(root):
             and set(data["splits"]) == set(SPLITS),
             f"Invalid protocol in rank {rank}",
         )
-        current = data["model"], data["factor"]
+        heads = data.get("locators")
+        if predicted:
+            require(isinstance(heads, list) and len(heads) == 2 and all(heads), "Missing locator checkpoints")
+        else:
+            require(heads is None, "Use check_resolution3.py for a predicted-crop run")
+        current = data["model"], data["factor"], heads
         require(
             current[0] and current[1] > 0 and (settings is None or settings == current),
             f"Inconsistent checkpoint or patch size in rank {rank}",
@@ -105,7 +115,7 @@ def validate(root):
                 f"{split} rank {rank}: incomplete or duplicated questions",
             )
             for row in rows:
-                validate_row(row, split, data["factor"])
+                row_check(row, split, data["factor"])
             results[split].extend(rows)
     for rows in results.values():
         rows.sort(key=lambda row: row["index"])
@@ -114,14 +124,15 @@ def validate(root):
 
 def contrast(rows, name, metric="ce"):
     """Resample whole image groups. Keep the mean over questions in each bootstrap replicate."""
-    terms = CONTRASTS[name]
+    terms = CONTRASTS[name] if isinstance(name, str) else name
+    scale = {"ce": 1, "option_ce": 1, "margin": -1, "correct": -100}[metric]
     diffs, groups, indices = [], {}, []
     for row in rows:
         scores = row["scores"]
         if any(a not in scores or b not in scores for a, b in terms):
             continue
         diff = sum(scores[a][metric] - scores[b][metric] for a, b in terms)
-        diffs.append(diff if metric == "ce" else -100 * diff)
+        diffs.append(scale * diff)
         indices.append(groups.setdefault(row["image"], len(groups)))
     if not diffs:
         return None

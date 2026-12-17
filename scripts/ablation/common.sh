@@ -58,7 +58,7 @@ need "$M2"
 # The resolution oracle uses the backbone alone. Neither probe invokes lmms-eval.
 if [[ "$NAME" != resolution ]]; then
     need "$W2"
-    if [[ "$NAME" != intrinsic ]]; then
+    if [[ "$NAME" != intrinsic && "$NAME" != resolution3 ]]; then
         need "$H2" "$LMMS_EVAL_DIR"
     fi
 fi
