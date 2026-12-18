@@ -151,7 +151,7 @@ def test_reject_broken_sweep(tmp_path, bad):
         check3.validate(tmp_path)
 
 
-@pytest.mark.parametrize("experiment", ["resolution", "resolution3", "resolution4", "resolution5"])
+@pytest.mark.parametrize("experiment", ["resolution", "resolution3", "resolution4", "resolution5", "resolution6a"])
 @pytest.mark.parametrize(("world", "mode"), [(1, "smoke"), (3, "full")])
 def test_resolution_launch(tmp_path, world, mode, experiment):
     # Neither probe requires a density checkpoint or eval repository.
@@ -162,7 +162,8 @@ def test_resolution_launch(tmp_path, world, mode, experiment):
     e3 = experiment == "resolution3"
     e4 = experiment == "resolution4"
     e5 = experiment == "resolution5"
-    if e3 or e4 or e5:
+    e6 = experiment == "resolution6a"
+    if e3 or e4 or e5 or e6:
         for name in ("loc/where_lm8_ce20.pt", "archive/heads/where_lm8_smcn_hd.pt"):
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,6 +173,10 @@ def test_resolution_launch(tmp_path, world, mode, experiment):
         from test_resolution5 import lr_shard
 
         make = lr_shard
+    if e6:
+        from test_resolution6 import spatial_shard
+
+        make = spatial_shard
     for rank in range(world):
         (tmp_path / f"stub-{rank}").write_text(json.dumps(make(mode, rank, world)))
     stub = tmp_path / "torchrun"
@@ -189,7 +194,8 @@ else:
     world = int(args[args.index("--nproc_per_node")+1])
     assert world == 3 and "scripts/resolution_probe.py" in args
 out = Path(args[args.index("--out")+1])
-assert ("--locators" in args) == bool({"resolution3_v1", "resolution4_v1", "resolution5_v1"}.intersection(out.parts))
+assert ("--locators" in args) == ("resolution_v1" not in out.parts)
+assert ("--spatial-cues" in args) == ("resolution6a_v1" in out.parts)
 assert ("--lr-sweep" in args) == ("resolution5_v1" in out.parts)
 assert ("--factorial" in args) == ("resolution4_v1" in out.parts)
 if "--locators" in args:
@@ -238,10 +244,15 @@ if os.environ.get("CORRUPT"):
     result = launch()
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"PASS {mode}" in result.stdout
-    if e4 or e5:
+    if e4 or e5 or e6:
         fields = ("A-B-C+D interaction", "F-D", "Strict ABCD", "Strict AE")
         if e5:
             fields = ("multi-xy", "swap", "P90", "vs 640", "relpos", "Strict", "nearest single")
+        if e6:
+            fields = ("XY vs ID", "XY vs list", "XY vs random", "GT minus CN", "PASS " + mode + ": 6A")
+            assert "TTFT" not in result.stdout
+            if mode == "full":
+                assert "sa1b_hd n=1212" in result.stdout and "relpos new images" in result.stdout
         assert all(s in result.stdout for s in fields)
         pointer = tmp_path / "logs" / (experiment + (".last" if mode == "full" else ".smoke.last"))
         assert Path(pointer.read_text().strip()) == tmp_path / f"logs/{experiment}_v1/trial"

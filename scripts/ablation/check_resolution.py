@@ -77,7 +77,10 @@ def validate_scores(row, split, factor, required):
             require("correct" not in values, f"{prefix}: VisCoT does not have letter accuracy")
 
 
-def validate(root, *, row_check=validate_row, predicted=False, protocol_check=None, lr_budget=LR_BUDGET):
+def validate(
+    root, *, row_check=validate_row, predicted=False, protocol_check=None, lr_budget=LR_BUDGET,
+    split_counts=None,
+):
     mode = (root / "mode").read_text().strip()
     world = int((root / "world").read_text())
     require(mode in SAMPLES and world > 0, "Invalid run mode or world size")
@@ -112,8 +115,9 @@ def validate(root, *, row_check=validate_row, predicted=False, protocol_check=No
         )
         settings = current
         for split, rows in data["splits"].items():
+            count = SAMPLES[mode] if split_counts is None else split_counts[mode][split]
             require(
-                [r["index"] for r in rows] == list(range(rank, SAMPLES[mode], world)),
+                [r["index"] for r in rows] == list(range(rank, count, world)),
                 f"{split} rank {rank}: incomplete or duplicated questions",
             )
             for row in rows:

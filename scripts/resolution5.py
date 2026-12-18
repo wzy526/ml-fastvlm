@@ -84,24 +84,30 @@ def xy_text(box):
     return "[" + ",".join(f"{round(v * 1000):04d}" for v in box) + "]"
 
 
-def make_inputs(processor, factor, question, lr, crops, coords):
+def coordinate_cue(coords):
+    if coords is None:
+        return {"lead": "", "tags": []}
+    return {
+        "lead": " Each crop is preceded by [left,top,right,bottom] in the original image, "
+        "from 0 to 1000, origin at top left. ",
+        "tags": [xy_text(box) + " " for box in coords],
+    }
+
+
+def make_inputs(processor, factor, question, lr, crops, cue):
     from llava.model.where_dat import WHERE_HINT
 
     q = {"type": "text", "text": question}
     content = [{"type": "image", "image": lr}, q]
     if crops:
         content.append({"type": "text", "text": WHERE_HINT})
-        if coords is not None:
-            content.append(
-                {
-                    "type": "text",
-                    "text": " Each crop is preceded by [left,top,right,bottom] in the original image, "
-                    "from 0 to 1000, origin at top left. ",
-                }
-            )
+        if cue["lead"]:
+            content.append({"type": "text", "text": cue["lead"]})
+        if cue["tags"] and len(cue["tags"]) != len(crops):
+            raise ValueError("Expected a tag for every crop")
         for i, crop in enumerate(crops):
-            if coords is not None:
-                content.append({"type": "text", "text": xy_text(coords[i]) + " "})
+            if cue["tags"]:
+                content.append({"type": "text", "text": cue["tags"][i]})
             content.append({"type": "image", "image": crop})
         content.append(q)
     messages = [
@@ -136,11 +142,7 @@ def run_view(
     choices=None,
 ):
     """Without labels, execute one independent greedy first-token request."""
-    import torch
-
-    from scripts.resolution_probe import answer_score
-
-    factor, device = backbone.factor, backbone.model.device
+    factor = backbone.factor
     if preview is None:
         cap = budget + (GRID**2 if arm == "global" else 0)
         preview = original.resize(preview_size(original.size, factor, cap), Image.BICUBIC)
@@ -152,7 +154,20 @@ def run_view(
         size = tuple(v * factor for v in crop_grid(len(regions)))
         source = preview if arm.endswith("-lr") else original
         crops = [render(source, region, size) for region in regions]
-    enc = make_inputs(processor, factor, question, preview, crops, coords)
+    score = score_crops(backbone, processor, question, preview, crops, coordinate_cue(coords), labels, choices)
+    if coords is not None and labels is not None:
+        score["xy"] = [xy_text(box) for box in coords]
+    return score
+
+
+def score_crops(backbone, processor, question, preview, crops, cue, labels, choices):
+    """Shared answer path. E6 reuses the same ordered crop images for every cue."""
+    import torch
+
+    from scripts.resolution_probe import answer_score
+
+    factor, device = backbone.factor, backbone.model.device
+    enc = make_inputs(processor, factor, question, preview, crops, cue)
     ids = enc["input_ids"].to(device)
     prompt_tokens = ids.shape[1]
     visual = ids == backbone.model.config.image_token_id
@@ -173,8 +188,6 @@ def run_view(
     if labels is None:
         return int(out.logits[0, -1].argmax().item())
     score = answer_score(out.logits[0], labels, choices)
-    if coords is not None:
-        score["xy"] = [xy_text(box) for box in coords]
     return dict(score, prompt_tokens=prompt_tokens, visual_tokens=tokens)
 
 
