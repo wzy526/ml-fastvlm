@@ -14,16 +14,29 @@ from scripts.resolution_views import PEAK_CELLS, UNION_K, UNION_TAU
 
 def cn_boxes(cn):
     """Keep the individual E3 boxes in descending peak order, before union."""
+    return _decode_peaks(cn, UNION_TAU)[0]
+
+
+def _decode_peaks(cn, tau):
     h, w, channels = cn.shape
     if channels != 5 or not torch.isfinite(cn).all():
         raise ValueError("Invalid CenterNet output")
     boxes = []
-    for y, x in nms_peaks(cn[..., 0], UNION_K, 2, UNION_TAU):
+    peaks = nms_peaks(cn[..., 0], UNION_K, 2, tau)
+    for y, x in peaks:
         o = cn[y, x]
         width, height = (math.exp(float(v)) for v in o[1:3].clamp(-5, 6))
         box = _place((x + float(o[3])) / w, (y + float(o[4])) / h, width / w, height / h)
         boxes.append(tuple(min(1.0, max(0.0, v)) for v in box))
-    return boxes
+    return boxes, peaks
+
+
+def cn_peaks(cn):
+    """E7 fixed four and the E3 thresholded prefix from a single heatmap."""
+    boxes, peaks = _decode_peaks(cn, 0.0)
+    p = cn[..., 0].float().flatten().softmax(0).reshape(cn.shape[:2])
+    probs = [float(p[y, x]) for y, x in peaks]
+    return boxes, probs, sum(v >= UNION_TAU * probs[0] for v in probs)
 
 
 def decode(where, cn, relative):
@@ -85,7 +98,7 @@ class Locators:
         self.where = frozen(where_path, 1)
         self.cn = frozen(cn_path, 5)
 
-    def _read(self, lr, question, heads, cn_only=False):
+    def _read(self, lr, question, heads, cn_only=False, decoder=cn_boxes):
         backbone = self.backbone
         text = where_prefix(self.processor, lr, question, "train")
         enc = self.processor(text=[text], images=[lr], return_tensors="pt")
@@ -114,7 +127,7 @@ class Locators:
             raise ValueError("Invalid LR token grid or missing full attention")
         if cn_only:
             states = out.hidden_states[self.where_layer][0]
-            return cn_boxes(self.cn(states[img].reshape(h, w, -1), states[txt]))
+            return decoder(self.cn(states[img].reshape(h, w, -1), states[txt]))
         attn = image_attention(self.attention, *captured[0], img, txt).mean((0, 1)).reshape(h, w)
         if not heads:
             return attn
@@ -126,6 +139,10 @@ class Locators:
     def boxes(self, lr, question):
         """One actual locator pass. No neutral prompt or unrelated attention maps."""
         return self._read(lr, question, True, cn_only=True)
+
+    @torch.inference_mode()
+    def peaks(self, lr, question):
+        return self._read(lr, question, True, cn_only=True, decoder=cn_peaks)
 
     @torch.inference_mode()
     def __call__(self, lr, question):

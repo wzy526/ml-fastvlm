@@ -10,7 +10,7 @@ vc=$OSS_DATA/extra_0916/viscot_bbox.heldout.json
 need "$sa" "$vc"
 probe=resolution
 flags=(--model "$M2")
-if [[ "$NAME" == resolution[345] || "$NAME" == resolution6a ]]; then
+if [[ "$NAME" == resolution[3457] || "$NAME" == resolution6a ]]; then
     probe=$NAME
     cn=$A/heads/where_lm8_smcn_hd.pt
     need "$W2" "$cn"
@@ -21,6 +21,8 @@ if [[ "$NAME" == resolution[345] || "$NAME" == resolution6a ]]; then
         flags+=(--lr-sweep)
     elif [[ "$probe" == resolution6a ]]; then
         flags+=(--spatial-cues)
+    elif [[ "$probe" == resolution7 ]]; then
+        flags+=(--quality-seven)
     fi
 fi
 mode=full
@@ -49,20 +51,27 @@ fi
 if ! "${launcher[@]}" scripts/resolution_probe.py "${flags[@]}" --mode "$mode" \
     --image_root "$HOME/sft_data/train_split" --sa1b_hd "$sa" --viscot "$vc" --out "$dir" > "$log" 2>&1; then
     say "FAILED, see $log"
+    grep -am 1 -E 'Invalid CUDA_VISIBLE_DEVICES|more than allocated GPU number' "$log" || true
     grep -am 1 -E '^[[:alnum:]_.]+(Error|Exception):' "$log" || true
     tail -n 35 "$log"
     exit 1
 fi
 checks=("$dir")
-if [[ "$probe" == resolution[45] || "$probe" == resolution6a ]]; then
+if [[ "$probe" == resolution[457] || "$probe" == resolution6a ]]; then
     checks+=(--expect "$mode")
+fi
+if [[ "$probe" == resolution7 ]]; then
+    checks+=(--decisions "$dir/decisions.json")
 fi
 python "scripts/ablation/check_${probe}.py" "${checks[@]}" | tee "$dir/summary.txt"
 if [[ "$mode" == full ]]; then
     cp "$dir"/{mode,world,rank-*.json,summary.txt} "$archive/"
+    if [[ "$probe" == resolution7 ]]; then
+        cp "$dir/decisions.json" "$archive/"
+    fi
     say "archived $archive"
 fi
-if [[ "$probe" == resolution[45] || "$probe" == resolution6a ]]; then
+if [[ "$probe" == resolution[457] || "$probe" == resolution6a ]]; then
     pointer=$L/$probe.last
     [[ "$mode" == smoke ]] && pointer=$L/$probe.smoke.last
     echo "$dir" > "$pointer.$$"

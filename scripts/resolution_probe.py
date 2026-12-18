@@ -1,4 +1,4 @@
-"""Experiments 2–6A. Does reading original pixels help at fixed geometry and cost?
+"""Experiments 2–7. Does reading original pixels help at fixed geometry and cost?
 
 E2–4 use one unpadded prefill per condition. All two-image inputs share a single prompt,
 native M-RoPE grid and LR embedding. Only the second visual token block changes.
@@ -12,6 +12,7 @@ Boxes choose the oracle view offline. E5 and E6A include explicit position arms.
 --factorial replaces the sweep with E4 paired centre and extent interventions.
 --lr-sweep runs E5, including independent multi-crop and first-token benchmarks.
 --spatial-cues runs E6A, quality only, with the same ordered crops across text controls.
+--quality-seven runs E7A/B/C with shared frozen views and prompt-only observations.
 """
 
 import argparse
@@ -207,9 +208,10 @@ def main():
     controls.add_argument("--factorial", action="store_true")
     controls.add_argument("--lr-sweep", action="store_true")
     controls.add_argument("--spatial-cues", action="store_true")
+    controls.add_argument("--quality-seven", action="store_true")
     args = parser.parse_args()
-    if (args.factorial or args.lr_sweep or args.spatial_cues) and not args.locators:
-        parser.error("E4, E5 and E6A require --locators")
+    if (args.factorial or args.lr_sweep or args.spatial_cues or args.quality_seven) and not args.locators:
+        parser.error("E4, E5, E6A and E7 require --locators")
     rank, world, local = (
         int(os.environ.get(key, default))
         for key, default in (("RANK", 0), ("WORLD_SIZE", 1), ("LOCAL_RANK", 0))
@@ -221,7 +223,11 @@ def main():
     backbone.model.requires_grad_(False)
     area = backbone.factor**2
     cap = LR_BUDGET
-    if args.lr_sweep:
+    if args.quality_seven:
+        from scripts import resolution7
+
+        cap = 2560
+    elif args.lr_sweep:
         from scripts import resolution5
 
         cap = max(resolution5.BUDGETS) + GRID**2
@@ -248,7 +254,10 @@ def main():
     }
     if locators is not None:
         report["locators"] = args.locators
-    if args.lr_sweep:
+    if args.quality_seven:
+        report.update(lr_budget=resolution7.BUDGET, protocol=resolution7.PROTOCOL)
+        print(f"E7 {report['protocol']}", flush=True)
+    elif args.lr_sweep:
         report.update(lr_budget=list(resolution5.BUDGETS), protocol=resolution5.protocol(args.mode),
                       gpu=torch.cuda.get_device_name(local))
         print(f"E5 {report['protocol']}", flush=True)
@@ -257,11 +266,19 @@ def main():
         print(f"E6A {report['protocol']} LR <= {cap}", flush=True)
     for split in SPLITS:
         count = resolution6.COUNTS[args.mode][split] if args.spatial_cues else SAMPLES[args.mode]
+        if args.quality_seven:
+            count = resolution7.COUNTS["full"][split]
         data = held_rows(getattr(args, split), str(args.image_root), split, count)
+        if args.quality_seven:
+            data = resolution7.cohort(data, split, args.mode)
         records = []
         for i in range(rank, len(data), world):
             try:
-                if args.spatial_cues:
+                if args.quality_seven:
+                    source_index, row = data[i]
+                    result = resolution7.evaluate(backbone, processor, locators, row, split)
+                    result["source_index"] = source_index
+                elif args.spatial_cues:
                     result = resolution6.evaluate(backbone, processor, locators, data[i], split)
                 elif args.lr_sweep:
                     result = resolution5.evaluate(
