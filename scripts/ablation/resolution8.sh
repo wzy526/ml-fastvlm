@@ -2,7 +2,10 @@
 # Run the offline E7 audit if available, then E8B smoke and full. No timers.
 set -eo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-source "${CONDA_SH:-$HOME/miniconda3/bin/activate}" "${CONDA_ENV:-fastvlm}"
+CONDA_ENV=${CONDA_ENV:-fastvlm}
+[[ "$CONDA_ENV" == */* && ! -d "$CONDA_ENV" ]] && CONDA_ENV=fastvlm
+export CONDA_ENV
+source "${CONDA_SH:-$HOME/miniconda3/bin/activate}" "$CONDA_ENV"
 set -u
 X=${X:-/data/oss_bucket_0/wangziyi/vldat_experiments/sa1b_ldat}
 A=${A:-$X/ablation}

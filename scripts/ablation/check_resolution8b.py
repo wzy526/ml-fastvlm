@@ -154,7 +154,7 @@ def validate(root):
         require(
             r["image"] not in seen
             and index > last
-            and (index == 0 or index > n)
+            and index >= n
             and r["qtype"] == "count"
             and sorted(r["options"]) == [2, 3, 4, 5],
             "Reserve overlap or invalid fixed options",

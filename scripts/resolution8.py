@@ -39,10 +39,11 @@ def count_options(row):
 
 
 def reserve(all_rows, main):
-    """Indices in the seed-0 shuffled, valid JSON (before held_rows skips row zero)."""
+    """Use E7 source indices throughout, after skipping the first shuffled row."""
     seen = {image_id(r["path"]) for r in main}
+    seen.add(image_id(all_rows[0]["path"]))
     extra = []
-    for i, row in enumerate(all_rows):
+    for i, row in enumerate(all_rows[1:]):
         key = image_id(row["path"])
         if key in seen or row["qtype"] != "count" or not 2 <= len(row["boxes"]) <= 5:
             continue

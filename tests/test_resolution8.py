@@ -94,11 +94,11 @@ def test_reserved_set_excludes_any_main_image_and_fixes_candidates():
     ]
     rows = e8.reserve(data, data[1:3])
     assert rows == e8.reserve(data, data[1:3])
-    assert [i for i, r in rows] == [3, 4]
+    assert [i for i, r in rows] == [2, 3]
     for i, row in rows:
         opts = e8.count_options(row)
         assert sorted(opts) == [2, 3, 4, 5]
-        assert opts[ord(row["a"]) - 65] == len(data[i]["boxes"])
+        assert opts[ord(row["a"]) - 65] == len(data[i + 1]["boxes"])
     assert "directly" not in data[3]["q"]
 
 
@@ -308,7 +308,8 @@ def test_cpu_e7_audit_against_original_shuffled_json(tmp_path):
     assert "PASS smoke: 8A" in result.stdout and "n=4 images=4" in result.stdout
     main = held_rows(source, "", "sa1b_hd", 1212)
     combined, manifest = e8.prepare(main, "sa1b_hd", "full", source, "")
-    assert len(manifest) == n - 1212 and len(combined) == n
+    assert len(manifest) == n - 1213 and len(combined) == n - 1
+    assert [index for index, _ in combined] == list(range(n - 1))
 
 
 def test_cluster_sequence_and_smoke_failure(tmp_path):
@@ -321,6 +322,8 @@ def test_cluster_sequence_and_smoke_failure(tmp_path):
     e7.mkdir(parents=True)
     (e7 / "mode").write_text("full")
     (e7 / "summary.txt").write_text("PASS full: 7ABC")
+    activation = tmp_path / "activate"
+    activation.write_text('[[ "$1" == fastvlm ]]\n')
     log = tmp_path / "calls"
     for name, text in [
         ("python", 'echo "python $*" >> "$CALLS"'),
@@ -339,7 +342,8 @@ def test_cluster_sequence_and_smoke_failure(tmp_path):
         L=str(root),
         A=str(tmp_path / "archive"),
         EVAL_NPROC="4",
-        CONDA_SH="/dev/null",
+        CONDA_SH=str(activation),
+        CONDA_ENV=str(tmp_path / "missing-env"),
     )
     command = ["/bin/bash", "scripts/ablation/resolution8.sh"]
     subprocess.run(command, check=True, env=env)
