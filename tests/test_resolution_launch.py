@@ -151,7 +151,7 @@ def test_reject_broken_sweep(tmp_path, bad):
         check3.validate(tmp_path)
 
 
-@pytest.mark.parametrize("experiment", ["resolution", "resolution3", "resolution4", "resolution5", "resolution6a", "resolution7"])
+@pytest.mark.parametrize("experiment", ["resolution", "resolution3", "resolution4", "resolution5", "resolution6a", "resolution7", "resolution8b"])
 @pytest.mark.parametrize(("world", "mode"), [(1, "smoke"), (3, "full")])
 def test_resolution_launch(tmp_path, world, mode, experiment):
     # Neither probe requires a density checkpoint or eval repository.
@@ -164,7 +164,8 @@ def test_resolution_launch(tmp_path, world, mode, experiment):
     e5 = experiment == "resolution5"
     e6 = experiment == "resolution6a"
     e7 = experiment == "resolution7"
-    if e3 or e4 or e5 or e6 or e7:
+    e8 = experiment == "resolution8b"
+    if e3 or e4 or e5 or e6 or e7 or e8:
         for name in ("loc/where_lm8_ce20.pt", "archive/heads/where_lm8_smcn_hd.pt"):
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,6 +183,10 @@ def test_resolution_launch(tmp_path, world, mode, experiment):
         from test_resolution7 import quality_shard
 
         make = quality_shard
+    if e8:
+        from test_resolution8 import fixed_shard
+
+        make = fixed_shard
     for rank in range(world):
         (tmp_path / f"stub-{rank}").write_text(json.dumps(make(mode, rank, world)))
     stub = tmp_path / "torchrun"
@@ -200,6 +205,7 @@ else:
     assert world == 3 and "scripts/resolution_probe.py" in args
 out = Path(args[args.index("--out")+1])
 assert ("--locators" in args) == ("resolution_v1" not in out.parts)
+assert ("--fixed-four" in args) == ("resolution8b_v1" in out.parts)
 assert ("--quality-seven" in args) == ("resolution7_v1" in out.parts)
 assert ("--spatial-cues" in args) == ("resolution6a_v1" in out.parts)
 assert ("--lr-sweep" in args) == ("resolution5_v1" in out.parts)
@@ -250,7 +256,7 @@ if os.environ.get("CORRUPT"):
     result = launch()
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"PASS {mode}" in result.stdout
-    if e4 or e5 or e6 or e7:
+    if e4 or e5 or e6 or e7 or e8:
         fields = ("A-B-C+D interaction", "F-D", "Strict ABCD", "Strict AE")
         if e5:
             fields = ("multi-xy", "swap", "P90", "vs 640", "relpos", "Strict", "nearest single")
@@ -266,6 +272,10 @@ if os.environ.get("CORRUPT"):
             assert len(json.loads(saved.read_text())["sa1b_hd"]) == (1212 if mode == "full" else 8)
             if mode == "full":
                 assert (tmp_path / "archive/resolution7_v1/trial/decisions.json").read_bytes() == saved.read_bytes()
+        if e8:
+            fields = ("8B", "D-C", "C-B", "D-E", "macro-4bins", "global-2x2", "viscot")
+            assert "TTFT" not in result.stdout
+            assert ("reserve n=4" in result.stdout) == (mode == "full")
         assert all(s in result.stdout for s in fields)
         pointer = tmp_path / "logs" / (experiment + (".last" if mode == "full" else ".smoke.last"))
         assert Path(pointer.read_text().strip()) == tmp_path / f"logs/{experiment}_v1/trial"

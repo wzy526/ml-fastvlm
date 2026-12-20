@@ -10,7 +10,7 @@ vc=$OSS_DATA/extra_0916/viscot_bbox.heldout.json
 need "$sa" "$vc"
 probe=resolution
 flags=(--model "$M2")
-if [[ "$NAME" == resolution[3457] || "$NAME" == resolution6a ]]; then
+if [[ "$NAME" == resolution[3457] || "$NAME" == resolution6a || "$NAME" == resolution8b ]]; then
     probe=$NAME
     cn=$A/heads/where_lm8_smcn_hd.pt
     need "$W2" "$cn"
@@ -23,6 +23,8 @@ if [[ "$NAME" == resolution[3457] || "$NAME" == resolution6a ]]; then
         flags+=(--spatial-cues)
     elif [[ "$probe" == resolution7 ]]; then
         flags+=(--quality-seven)
+    elif [[ "$probe" == resolution8b ]]; then
+        flags+=(--fixed-four)
     fi
 fi
 mode=full
@@ -57,7 +59,7 @@ if ! "${launcher[@]}" scripts/resolution_probe.py "${flags[@]}" --mode "$mode" \
     exit 1
 fi
 checks=("$dir")
-if [[ "$probe" == resolution[457] || "$probe" == resolution6a ]]; then
+if [[ "$probe" == resolution[457] || "$probe" == resolution6a || "$probe" == resolution8b ]]; then
     checks+=(--expect "$mode")
 fi
 if [[ "$probe" == resolution7 ]]; then
@@ -71,7 +73,7 @@ if [[ "$mode" == full ]]; then
     fi
     say "archived $archive"
 fi
-if [[ "$probe" == resolution[457] || "$probe" == resolution6a ]]; then
+if [[ "$probe" == resolution[457] || "$probe" == resolution6a || "$probe" == resolution8b ]]; then
     pointer=$L/$probe.last
     [[ "$mode" == smoke ]] && pointer=$L/$probe.smoke.last
     echo "$dir" > "$pointer.$$"
