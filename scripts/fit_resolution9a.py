@@ -222,10 +222,12 @@ def fit(meta, rows, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
+    parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     args = parser.parse_args()
     mode = (args.run / "mode").read_text().strip()
     meta, rows = load_run(args.run, mode)
-    result = fit(meta, rows, torch.device("cuda:0"))
+    result = fit(meta, rows, torch.device(args.device))
+    result["meta"]["fit_device"] = args.device
     (args.run / "results.json").write_text(json.dumps(result, allow_nan=False))
 
 

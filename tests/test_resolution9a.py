@@ -210,8 +210,8 @@ def test_launcher_respects_allocation_and_requires_smoke_success(tmp_path):
 import os, sys
 from pathlib import Path
 argv = sys.argv
-assert os.environ["CUDA_VISIBLE_DEVICES"] == "4,7"
 if Path(argv[0]).name == "torchrun":
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "4,7"
     assert argv[argv.index("--nproc_per_node")+1]=="2"
     assert "scripts.resolution9a" in argv
     dst = Path(argv[argv.index("--out")+1])
@@ -219,7 +219,16 @@ if Path(argv[0]).name == "torchrun":
         sys.exit(1)
     for i in range(2):
         (dst/f"rank-{i}.pt").touch()
+elif "scripts.resolution9a" in argv:
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == os.environ["EXPECTED_MASK"]
+    (Path(argv[argv.index("--out")+1])/"rank-0.pt").touch()
 elif "scripts.fit_resolution9a" in argv:
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == os.environ.get("EXPECTED_MASK", "4")
+    assert [os.environ[k] for k in ("WORLD_SIZE","RANK","LOCAL_RANK")] == ["1","0","0"]
+    assert argv[argv.index("--device")+1] == os.environ.get("FIT_DEVICE","cuda:0")
+    if os.environ.get("FIT_FAIL"):
+        sys.exit("CUDA failed at initialization")
+    assert (Path(argv[-1])/"rank-0.pt").exists()
     (Path(argv[-1])/"results.json").touch()
 else:
     assert "scripts/ablation/check_resolution9a.py" in argv
@@ -242,12 +251,16 @@ else:
         RUN_ID="ok",
         KEEP_FEATURES="0",
     )
-    env.pop("SMOKE", None)
+    for key in ("SMOKE", "RESUME_FIT", "FIT_DEVICE"):
+        env.pop(key, None)
 
     def run(**opts):
+        child = dict(env, **opts)
+        if child.get("CUDA_VISIBLE_DEVICES") is None:
+            child.pop("CUDA_VISIBLE_DEVICES", None)
         return subprocess.run(
             ["bash", "scripts/ablation/resolution9a.sh"],
-            env=dict(env, **opts),
+            env=child,
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True,
             check=False,
@@ -263,3 +276,29 @@ else:
     assert (tmp_path / "resolution9a.last").read_text().strip().endswith("full_ok")
     assert (tmp_path / "resolution9a.smoke.last").read_text().strip().endswith("smoke_ok")
     assert (tmp_path / "archive/resolution9a_v1/full_ok/results.json").exists()
+
+    assert run(RESUME_FIT="latest").returncode != 0
+    # Retrying the smoke fit must keep the old ranks, then launch full with the original mask.
+    assert run(RUN_ID="repeat", FIT_FAIL="1").returncode != 0
+    failed = tmp_path / "resolution9a_v1/smoke_repeat"
+    assert (failed / "rank-1.pt").exists()
+    retry = run(RUN_ID="continued", RESUME_FIT="latest")
+    assert retry.returncode == 0, retry.stderr
+    assert (tmp_path / "resolution9a.smoke.last").read_text().strip() == str(failed)
+    assert "CUDA failed" in (failed / "fit.log").read_text()
+    assert (tmp_path / "archive/resolution9a_v1/full_continued/results.json").exists()
+
+    # A full fit retry doesn't need the checkpoint, extraction process count or original allocation.
+    assert run(RUN_ID="cached", SMOKE="0", FIT_FAIL="1").returncode != 0
+    (tmp_path / "config.json").unlink()
+    retry = run(
+        RESUME_FIT="latest", CUDA_VISIBLE_DEVICES="GPU-first", EXPECTED_MASK="GPU-first", FAIL="1"
+    )
+    assert retry.returncode == 0, retry.stderr
+    assert (tmp_path / "archive/resolution9a_v1/full_cached/results.json").exists()
+    (tmp_path / "config.json").touch()
+    trial = run(EVAL_NPROC="1", SMOKE="1", RUN_ID="elastic", CUDA_VISIBLE_DEVICES=None, EXPECTED_MASK="0")
+    assert trial.returncode == 0, trial.stderr
+
+    trial = run(RUN_ID="cpu", SMOKE="1", FIT_DEVICE="cpu", EXPECTED_MASK="")
+    assert trial.returncode == 0, trial.stderr

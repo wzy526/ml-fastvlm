@@ -59,3 +59,18 @@ python scripts/ablation/check_resolution9a.py "$D9" --expect full --brief
 去掉 `--brief` 可查看逐层验证误差及各来源的测试误差。默认用 `$HOME/vldat_experiments/0924_miniE1_2k/checkpoint-1000`，可通过 `MODEL_PATH`、`VISCOT_DIR`、`IMAGE_ROOT` 覆盖模型、两份 JSON 所在目录和图片根目录。
 
 工作目录默认为 `/tmp/ablation`，可用 `L` 覆盖。建议预留约 20 GiB 临时空间。成功后默认移除本次特征分片，`KEEP_FEATURES=1` 可保留。完整运行将逐题预测、验证曲线、摘要和代码版本归档到 `$A/resolution9a_v1`，未设置 `A` 时位于模型实验目录的 `ablation/resolution9a_v1` 下。
+
+### 特征已提取，拟合初始化失败时续跑
+
+当报错出现在 `fit_resolution9a.py` 第一次创建 CUDA 张量时，留在原 notebook 上执行以下命令。拟合进程会在导入 PyTorch 前只暴露第一张已分配的卡。若调度器未设置设备列表，该进程使用设备 0。多卡提取沿用原有设备列表。
+
+```bash
+cd ~/ml-fastvlm &&
+git pull --ff-only origin main &&
+unset RUN_ID SMOKE &&
+RESUME_FIT=latest EVAL_NPROC=4 bash scripts/ablation/resolution9a.sh
+```
+
+`latest` 按拟合日志修改时间选最近一次有 `fit.log` 且没有 `results.json` 的运行。也可以把 `latest` 换成 `resolution9a_v1` 下的目录名。程序读取该目录的原始分片数，核对所有分片和样本清单。若中断的是 smoke，拟合和校验通过后自动启动 full。若中断的是 full，只重试拟合、校验和归档。缺少分片时会停止并保留现有文件。
+
+可加 `FIT_DEVICE=cpu` 让拟合在 CPU 上完成。提取阶段仍需 GPU。只想恢复小样本时同时设 `SMOKE=1`。目录中的 `revision` 和 `fit_revision` 分别记录特征提取和探针拟合的代码版本。
