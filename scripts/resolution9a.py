@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+from collections import Counter
 from pathlib import Path
 
 from PIL import Image
@@ -18,7 +19,7 @@ SEED = 9
 ALPHAS = (0.01, 0.1, 1.0, 10.0)
 CAP = 640
 DENSE_LAYER = 8
-# Number of distinct train / validation images, held-out questions, optional pairs.
+# Extraction targets by path, before resolving identical file contents at fit time.
 SIZES = {"smoke": (16, 8, 8, 2), "full": (3000, 500, None, 128)}
 VECTORS = ("A1", "A2", "A3", "C2", "C1q", "C1a", "C1m")
 NAMES = {
@@ -97,6 +98,67 @@ def split_rows(train, held, root, mode):
         if pairs == max_pairs:
             break
     return rows
+
+
+def validate_layout(rows, mode, total):
+    """Check the original extraction order, including any rows excluded from fitting."""
+    if [r["index"] for r in rows] != list(range(total)):
+        raise ValueError("Missing or repeated rows")
+    n, v, limit, max_pairs = SIZES[mode]
+    t = sum(r["split"] == "test" for r in rows)
+    extra = len(rows) - n - v - t
+    if (
+        t < 2
+        or (limit is not None and t != limit)
+        or not 0 <= extra <= 2 * max_pairs
+        or extra % 2
+        or [r["split"] for r in rows] != ["train"] * n + ["val"] * v + ["test"] * t + ["pair"] * extra
+    ):
+        raise ValueError("Unexpected E9A split sizes or order")
+    if any(not r["digest"] for r in rows):
+        raise ValueError("Missing image digest")
+    pairs = rows[n + v + t :]
+    if any(a["digest"] != b["digest"] for a, b in zip(pairs[::2], pairs[1::2])):
+        raise ValueError("Unmatched natural question pair")
+
+
+def resolve_aliases(rows):
+    """Given a validated layout, keep all test questions and one fitting row per file digest."""
+    owners, excluded = {}, []
+    for split in ("test", "val", "train", "pair"):
+        group = [r for r in rows if r["split"] == split]
+        width = 2 if split == "pair" else 1
+        for start in range(0, len(group), width):
+            first = group[start]
+            owner = owners.setdefault(first["digest"], first["index"])
+            if split == "test" or owner == first["index"]:
+                continue
+            for r in group[start : start + width]:
+                excluded.append(
+                    {"index": r["index"], "split": split, "digest": r["digest"], "kept_index": owner}
+                )
+    dropped = {r["index"] for r in excluded}
+    kept = [r for r in rows if r["index"] not in dropped]
+    counts = Counter(r["split"] for r in kept)
+    if counts["train"] < 2 or not counts["val"]:
+        raise ValueError(f"Insufficient fitting rows after image deduplication: {dict(counts)}")
+    return kept, excluded
+
+
+def check_isolation(rows):
+    seen = {}
+    for r in rows:
+        if seen.setdefault(r["digest"], r["split"]) != r["split"]:
+            raise ValueError(f"Split leakage at row {r['index']}")
+
+
+def split_summary(meta, rows):
+    owners = {r["index"]: r["split"] for r in rows}
+    excluded = meta.get("excluded", [])
+    conflicts = Counter((r["split"], owners[r["kept_index"]]) for r in excluded)
+    details = ", ".join(f"{a} excluded for {b}={n}" for (a, b), n in conflicts.items())
+    counts = dict(Counter(owners.values()))
+    return f"Rows {counts} kept={len(rows)}/{meta['n']} excluded={len(excluded)} {details}".rstrip()
 
 
 def question_span(tokenizer, text, question, ids):

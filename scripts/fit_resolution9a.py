@@ -13,9 +13,12 @@ from scripts.resolution9a import (
     CAP,
     DENSE_LAYER,
     SEED,
-    SIZES,
     VECTORS,
+    check_isolation,
+    resolve_aliases,
     separated,
+    split_summary,
+    validate_layout,
 )
 
 
@@ -44,25 +47,16 @@ def load_run(root, mode):
     manifest = [{k: r[k] for k in ("image", "q", "box", "source", "split")} for r in rows]
     if hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest() != meta["manifest"]:
         raise ValueError("Row manifest mismatch")
-    n, v, limit, max_pairs = SIZES[mode]
-    t = sum(r["split"] == "test" for r in rows)
-    extra = len(rows) - n - v - t
-    if (
-        t < 2
-        or (limit is not None and t != limit)
-        or not 0 <= extra <= 2 * max_pairs
-        or extra % 2
-        or [r["split"] for r in rows] != ["train"] * n + ["val"] * v + ["test"] * t + ["pair"] * extra
-    ):
-        raise ValueError("Unexpected E9A split sizes or order")
-    for a, b in zip(rows[n + v + t :: 2], rows[n + v + t + 1 :: 2]):
-        if a["digest"] != b["digest"] or not separated(a, b):
+    validate_layout(rows, mode, meta["n"])
+    pairs = [r for r in rows if r["split"] == "pair"]
+    for a, b in zip(pairs[::2], pairs[1::2]):
+        if a["image"] != b["image"] or not separated(a, b):
             raise ValueError("Invalid natural question pair")
     seen = {}
     shape = rows[0]["features"].shape
     for r in rows:
-        if seen.setdefault(r["digest"], r["split"]) != r["split"]:
-            raise ValueError(f"Identical image across splits: {r['image']}")
+        if seen.setdefault(r["image"], r["digest"]) != r["digest"]:
+            raise ValueError(f"Image contents changed during extraction: {r['image']}")
         h, w, d = r["grid"].shape
         if (
             r["features"].shape != shape
@@ -74,7 +68,8 @@ def load_run(root, mode):
             or r["words"].shape[1] != d
         ):
             raise ValueError(f"Invalid feature size at row {r['index']}")
-    return meta, rows
+    kept, excluded = resolve_aliases(rows)
+    return dict(meta, excluded=excluded), kept
 
 
 def ridge(x, y, alpha):
@@ -185,7 +180,10 @@ def fit_dense(rows, train, val, epochs):
 
 
 def fit(meta, rows, device):
-    n, v, _, _ = SIZES[meta["mode"]]
+    check_isolation(rows)
+    # Extraction targets can exceed the retained counts. Never slice into held-out labels.
+    n = sum(r["split"] == "train" for r in rows)
+    v = sum(r["split"] == "val" for r in rows)
     boxes = torch.tensor([r["box"] for r in rows[: n + v]], device=device, dtype=torch.float32)
     train, val = ((boxes[:, :2] + boxes[:, 2:]) / 2).split([n, v])
     features = torch.stack([r.pop("features") for r in rows])
@@ -226,6 +224,7 @@ def main():
     args = parser.parse_args()
     mode = (args.run / "mode").read_text().strip()
     meta, rows = load_run(args.run, mode)
+    print(split_summary(meta, rows), flush=True)
     result = fit(meta, rows, torch.device(args.device))
     result["meta"]["fit_device"] = args.device
     (args.run / "results.json").write_text(json.dumps(result, allow_nan=False))

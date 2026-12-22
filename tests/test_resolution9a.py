@@ -128,12 +128,10 @@ def test_features_from_two_separate_prefills(tmp_path):
     assert not any("labels" in c or c["use_cache"] for c in calls)
 
 
-def test_sharded_fit_report_isolation_and_checker(tmp_path, capsys):
+@pytest.fixture
+def cached_run(tmp_path):
     import hashlib
     import json
-
-    from scripts.ablation.check_resolution9a import report, validate
-    from scripts.fit_resolution9a import fit, load_run
 
     train = [sample(i, q, x) for i in range(40) for q, x in [("one?", 0.15), ("two?", 0.75)]]
     rows = e9.split_rows(train, [sample(i) for i in range(50, 58)], tmp_path, "smoke")
@@ -160,26 +158,39 @@ def test_sharded_fit_report_isolation_and_checker(tmp_path, capsys):
         )
     (tmp_path / "world").write_text("3")
 
-    def write(rank):
-        torch.save({"meta": meta, "rank": rank, "rows": rows[rank::3]}, tmp_path / f"rank-{rank}.pt")
+    def write():
+        for rank in range(meta["world"]):
+            shard = {"meta": meta, "rank": rank, "rows": rows[rank :: meta["world"]]}
+            torch.save(shard, tmp_path / f"rank-{rank}.pt")
 
-    for i in range(3):
-        write(i)
     prev = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
-        result = fit(*load_run(tmp_path, "smoke"), torch.device("cpu"))
-        report(result, "smoke", False)
-        assert "PASS smoke" in capsys.readouterr().out
-        altered = copy.deepcopy(rows)
-        for row in altered:
-            if row["split"] == "test":
-                row["box"] = [0, 0, 1, 1]
-        rerun = fit(meta, altered, torch.device("cpu"))
-        assert result["selected"] == rerun["selected"]
-        assert [r.get("xy") for r in result["rows"]] == [r.get("xy") for r in rerun["rows"]]
+        yield meta, rows, write
     finally:
         torch.set_num_threads(prev)
+
+
+def test_sharded_fit_report_isolation_and_checker(tmp_path, capsys, cached_run):
+    from scripts.ablation.check_resolution9a import report, validate
+    from scripts.fit_resolution9a import fit, load_run
+
+    meta, rows, write = cached_run
+    write()
+    result = fit(*load_run(tmp_path, "smoke"), torch.device("cpu"))
+    report(result, "smoke", False)
+    assert "PASS smoke" in capsys.readouterr().out
+    altered = copy.deepcopy(rows)
+    for row in altered:
+        if row["split"] == "test":
+            row["box"] = [0, 0, 1, 1]
+    rerun = fit(meta, altered, torch.device("cpu"))
+    assert result["selected"] == rerun["selected"]
+    assert [r.get("xy") for r in result["rows"]] == [r.get("xy") for r in rerun["rows"]]
+    validate(rerun, "smoke")  # Legacy report without an exclusion log.
+    rerun["rows"][24]["digest"] = rerun["rows"][0]["digest"]
+    with pytest.raises(ValueError, match="Split leakage"):
+        validate(rerun, "smoke")
     with pytest.raises(ValueError):
         validate(result, "full")
     broken = copy.deepcopy(result)
@@ -189,12 +200,64 @@ def test_sharded_fit_report_isolation_and_checker(tmp_path, capsys):
     result["rows"][-1]["xy"]["A1"] = [0, float("nan")]
     with pytest.raises(ValueError):
         validate(result, "smoke")
-    rows[24]["digest"] = rows[0]["digest"]
-    write(0)
-    with pytest.raises(ValueError, match="Identical"):
-        load_run(tmp_path, "smoke")
     (tmp_path / "rank-1.pt").unlink()
     with pytest.raises(ValueError, match="Incomplete"):
+        load_run(tmp_path, "smoke")
+
+
+def test_cached_aliases_keep_test_questions_and_fit_only_clean_rows(tmp_path, cached_run, capsys):
+    from scripts.ablation.check_resolution9a import report, validate
+    from scripts.fit_resolution9a import fit, load_run
+
+    raw_meta, rows, write = cached_run
+    # Different file paths can carry the same image. Keep both held-out questions.
+    rows[0]["digest"] = rows[16]["digest"] = rows[25]["digest"] = rows[24]["digest"]
+    rows[1]["digest"] = rows[17]["digest"]
+    rows[3]["digest"] = rows[2]["digest"]
+    rows[19]["digest"] = rows[18]["digest"]
+    rows[32]["digest"] = rows[33]["digest"] = rows[4]["digest"]
+    write()
+    with pytest.raises(ValueError, match="Split leakage"):
+        fit(raw_meta, rows, torch.device("cpu"))
+    meta, kept = load_run(tmp_path, "smoke")
+    removed = {r["index"]: r["kept_index"] for r in meta["excluded"]}
+    assert removed == {0: 24, 16: 24, 1: 17, 3: 2, 19: 18, 32: 4, 33: 4}
+    assert [r["index"] for r in kept] == [i for i in range(len(rows)) if i not in removed]
+    result = fit(meta, kept, torch.device("cpu"))
+    test, pairs = validate(result, "smoke")
+    assert [r["index"] for r in test] == list(range(24, 32))
+    assert [r["index"] for r in pairs] == [34, 35]
+    train = torch.tensor([r["box"] for r in kept if r["split"] == "train"])
+    assert test[0]["xy"]["C3"] == pytest.approx(((train[:, :2] + train[:, 2:]) / 2).mean(0).tolist())
+    assert all("xy" not in r and "box" not in r for r in result["rows"] if r["index"] < 24)
+    report(result, "smoke", True)
+    log = capsys.readouterr().out
+    assert "held-out images 7" in log and "excluded=7" in log and "pair excluded for train=2" in log
+    for change in ("missing", "wrong_owner", "leak"):
+        bad = copy.deepcopy(result)
+        if change == "missing":
+            bad["meta"]["excluded"].pop()
+        elif change == "wrong_owner":
+            bad["meta"]["excluded"][0]["kept_index"] = 31
+        else:
+            bad["rows"][0]["digest"] = test[0]["digest"]
+        with pytest.raises(ValueError):
+            validate(bad, "smoke")
+
+
+def test_alias_cleanup_rejects_inconsistent_input_or_empty_fit(tmp_path, cached_run):
+    from scripts.fit_resolution9a import load_run
+
+    _, rows, write = cached_run
+    rows[33]["digest"] = "changed"
+    write()
+    with pytest.raises(ValueError):
+        load_run(tmp_path, "smoke")
+    rows[33]["digest"] = rows[32]["digest"]
+    for r in rows[:16]:
+        r["digest"] = rows[24]["digest"]
+    write()
+    with pytest.raises(ValueError, match="Insufficient"):
         load_run(tmp_path, "smoke")
 
 

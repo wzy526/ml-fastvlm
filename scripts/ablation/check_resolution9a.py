@@ -4,13 +4,24 @@ import argparse
 import json
 import math
 import sys
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.resolution9a import ALPHAS, CAP, DENSE_LAYER, NAMES, SEED, SIZES, VECTORS
+from scripts.resolution9a import (
+    ALPHAS,
+    CAP,
+    DENSE_LAYER,
+    NAMES,
+    SEED,
+    SIZES,
+    VECTORS,
+    check_isolation,
+    resolve_aliases,
+    split_summary,
+    validate_layout,
+)
 
 
 def require(ok, message):
@@ -28,23 +39,18 @@ def validate(data, expect):
         and meta["seed"] == SEED,
         "Incorrect protocol",
     )
-    require([r["index"] for r in rows] == list(range(meta["n"])), "Missing or repeated rows")
-    n, v, limit, max_pairs = SIZES[expect]
+    # Replay exclusions from raw indices. Older reports contain every extracted row.
+    if "excluded" in meta:
+        raw = sorted(rows + meta["excluded"], key=lambda r: r["index"])
+        validate_layout(raw, expect, meta["n"])
+        kept, excluded = resolve_aliases(raw)
+        require(kept == rows and excluded == meta["excluded"], "Invalid image exclusions or row order")
+    else:
+        validate_layout(rows, expect, meta["n"])
     test = [r for r in rows if r["split"] == "test"]
     pairs = [r for r in rows if r["split"] == "pair"]
-    require(
-        [r["split"] for r in rows]
-        == ["train"] * n + ["val"] * v + ["test"] * len(test) + ["pair"] * len(pairs)
-        and len(test) >= 2
-        and (limit is None or len(test) == limit)
-        and len(pairs) <= max_pairs * 2
-        and len(pairs) % 2 == 0,
-        "Wrong counts or split order",
-    )
-    seen = {}
+    check_isolation(rows)
     for row in rows:
-        image = row["digest"]
-        require(image and seen.setdefault(image, row["split"]) == row["split"], "Split leakage")
         h, w = row["grid_hw"]
         require(h > 0 and w > 0 and h * w <= CAP, "Invalid grid")
         if row["split"] in ("test", "pair"):
@@ -128,12 +134,7 @@ def report(data, expect, brief):
     print(f"E9A {expect} VisCoT LR <= {CAP} model={meta['model']} ranks={meta['world']}")
     if expect == "smoke":
         print("Smoke checks wiring only. Do not interpret effect sizes.")
-    print(
-        "Rows",
-        dict(Counter(r["split"] for r in data["rows"])),
-        "held-out images",
-        len({r["digest"] for r in test}),
-    )
+    print(split_summary(meta, data["rows"]), "held-out images", len({r["digest"] for r in test}))
     print("Selected on validation", chosen)
     print("Centre error lower is better. InBox and Cover10 higher are better.")
     print("arm  input              state   val_err   test_err   InBox%  Cover10%")
